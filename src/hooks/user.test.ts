@@ -53,6 +53,13 @@ describe('fetchUserProfile', () => {
     vi.unstubAllGlobals();
   });
 
+  it('treats a profile without claims as signed out', async () => {
+    for (const payload of [{}, { user: {} }, { user: null }]) {
+      mockFetch({ ok: true, status: 200, json: async () => payload });
+      await expect(fetchUserProfile()).resolves.toBeUndefined();
+    }
+  });
+
   it('returns the user from a session response', async () => {
     mockFetch({
       ok: true,

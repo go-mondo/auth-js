@@ -1,6 +1,7 @@
 import * as oidc from 'openid-client';
 import { assert, describe, expect, it, vi } from 'vitest';
 import { NO_STORE_CACHE_CONTROL } from './http/url';
+import { discoverOIDC } from './oauth/oidc';
 import { REFRESH_TOKEN_ROTATION_GRACE_SECONDS } from './oauth/refresh-grant-queue';
 import { createAuthHandler } from './server';
 import { createIdToken, createTestConfig } from './test-utils';
@@ -16,14 +17,16 @@ vi.mock('openid-client', async (load) => ({
 vi.mock('./oauth/oidc', async () => {
   const { Configuration } = await import('openid-client');
   return {
-    discoverOIDC: async () =>
-      new Configuration(
-        {
-          issuer: 'https://id.example.com',
-          authorization_endpoint: 'https://id.example.com/authorize',
-        },
-        'client-id',
-      ),
+    discoverOIDC: vi.fn(
+      async () =>
+        new Configuration(
+          {
+            issuer: 'https://id.example.com',
+            authorization_endpoint: 'https://id.example.com/authorize',
+          },
+          'client-id',
+        ),
+    ),
   };
 });
 
@@ -83,18 +86,34 @@ describe('standalone auth handler', () => {
     expect(missing.headers.get('location')).toBe(
       `${preview}/failed?error=callback_error`,
     );
-    // When existing session cookies exhaust header headroom, login fails cleanly to loginError on preview origin.
-    const noHeadroom = await handle(
-      new Request(`${preview}/auth/login`, {
-        headers: { cookie: `__Host-Mondo.Session=${'s'.repeat(14_200)}` },
-      }),
-    );
-    expect(noHeadroom.headers.get('location')).toBe(
+    vi.mocked(discoverOIDC).mockRejectedValueOnce(new Error('issuer down'));
+    const failed = await visit(`${preview}/auth/login`);
+    expect(failed.headers.get('location')).toBe(
       `${preview}/login-failed?error=login_error`,
     );
     const untrusted = await visit('https://other.example.com/auth/callback');
     expect(untrusted.headers.get('location')).toBe(
       `${origin}/failed?error=callback_error`,
+    );
+  });
+
+  it('starts a login even when leftover session cookies exhaust the header budget', async () => {
+    const handle = createAuthHandler(createTestConfig());
+    const response = await handle(
+      new Request(`${origin}/auth/login`, {
+        headers: { cookie: `__Host-Mondo.Session=${'s'.repeat(14_200)}` },
+      }),
+    );
+
+    expect(response.headers.get('location')).toMatch(
+      /^https:\/\/id\.example\.com\/authorize/,
+    );
+    const written = response.headers.getSetCookie();
+    expect(written).toContainEqual(
+      expect.stringMatching(/^__Host-Mondo\.Session=;.*Max-Age=0/),
+    );
+    expect(written).toContainEqual(
+      expect.stringMatching(/^__Host-Mondo\.Verification\.\d=Fe26/),
     );
   });
 

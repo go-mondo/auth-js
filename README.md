@@ -199,6 +199,23 @@ export function AuthLinks() {
 }
 ```
 
+## Running Behind a Reverse Proxy
+
+A self-hosted Next.js server (`next start`) builds `request.url` from its own
+address, such as `https://localhost:3000`. When that address isn't trusted, the
+SDK reads the public origin from `X-Forwarded-Proto` and `X-Forwarded-Host` (or
+`Host`). It must match `baseURL` or `trustedHosts`, so a forged header can't
+introduce another host. Configure your proxy to set these headers:
+
+```nginx
+proxy_set_header Host $host;
+proxy_set_header X-Forwarded-Host $host;
+proxy_set_header X-Forwarded-Proto $scheme;
+```
+
+Don't add the server's internal address to `trustedHosts`. Redirects would then
+use it instead of your public host.
+
 ## Public Routes and Server-Side Authorization
 
 If your matcher covers the whole app, pass public paths to `auth.proxy`.
@@ -207,7 +224,10 @@ If your matcher covers the whole app, pass public paths to `auth.proxy`.
 - Other string entries match exact path segments and their descendants:
   `'/pricing'` matches `'/pricing'` and `'/pricing/pro'`, and does **not**
   match `'/pricing-admin'` or `'/pricing2'`.
-- Regular expressions are tested directly against `pathname`.
+- Strings match decoded paths, so `'/über'` and `'/%C3%BCber'` are the same
+  entry.
+- Regular expressions are tested against the decoded path, or against its
+  percent-encoded form if the pattern contains a `%`.
 
 ```ts
 // src/proxy.ts
@@ -382,11 +402,21 @@ The hook calls `/auth/session` by default and returns `undefined` for 401/403
 responses. It can read either the default session JSON shape or a transformed
 route that returns `session.user` directly.
 
+A session `transform` also runs for signed-out visitors, with `undefined`. Use
+it to answer them with a `200`, such as
+`transform: (session) => ({ user: session?.user ?? null })`. An empty result
+returns `401` when signed out and `403` otherwise. JSON drops `undefined`
+properties, so `{ user: session?.user }` counts as empty when signed out.
+
 ## Getting an Access Token
 
 On the server, call `getAccessToken`. If the stored access token is expired and
 a refresh token is available, the package refreshes the access token and writes
-the updated authorization data back to the sealed session cookies.
+the updated authorization data back to the sealed session cookies. If the
+session already covers the requested `scopes`, the whole sign-in token is
+renewed and stored, so the returned token can carry more scopes than you asked
+for. Pass `refresh: true` with `scopes` to force a token limited to them; that
+token isn't stored.
 
 ```ts
 // src/app/api/reports/route.ts
@@ -465,6 +495,10 @@ login can finish later and carry a newer timestamp. Enabled hooks fetch
 fresh data when needed. Disabled hooks can use `refetch()`.
 
 Both hooks honor cancellation from TanStack Query and from `request.signal`.
+For access tokens (`useAccessToken` and `createAccessTokenProvider`),
+cancelling drops the result but lets the request finish: its response may
+carry the only copy of a rotated refresh token. The provider's callers share a
+pending request for up to 30 seconds. Unmounting doesn't cancel it.
 They ignore `placeholderData`, including `keepPreviousData`, so a pending
 query cannot display a profile or token from another account.
 On an account or tenant switch, the SDK clears cached tokens before notifying
@@ -480,6 +514,11 @@ throws, the hook and its `refetch()` result report the error with
 `data: undefined` so the previous account's data stays hidden. Both hooks
 preserve selector memoization across renders. Session changes trigger a
 fresh read even when `notifyOnChangeProps` excludes `data`.
+
+A logout started in the browser hides the outgoing profile for up to 10
+seconds while the server confirms it. If no confirmation arrives, mounted
+profile and token queries ask the server once more, so a failed logout or a
+quick sign-in shows up in every tab.
 
 Clearing credentials and replacing profiles across accounts or tenants bypass
 custom `structuralSharing` functions, and `resetQueries()` after logout keeps
@@ -769,7 +808,8 @@ from a prior `sid` are ignored and cleared on the next login or logout). Login
 transaction verification is stored in up to 3 bounded physical cookies
 (`__Host-Mondo.Verification.0`..`.2`) with an explicit short lifetime (10 minutes
 by default, configurable via `transaction.ttl`) and does not clear an existing
-session until the replacement callback succeeds.
+session until the replacement callback succeeds, unless that session's cookies
+leave no room to start a login (see the cookie budgets below).
 
 If delayed responses overwrite a reused slot, the worker that wrote the update
 can recover its latest sealed value. Each auth client retains up to 2,000
@@ -811,20 +851,27 @@ of session update.
   and the SDK persists the rotated refresh token. The next call to
   `getAccessToken()` obtains a fresh grant when the access token was too large
   to cache. An unchanged sign-in token remains available after a resource grant.
-  Login checks that the refresh token itself fits before replacing an existing
-  session. If a later rotation exceeds this limit even on its own, the session
-  update fails and the user may need to sign in again.
+  Login checks that the refresh token fits, both on its own and beside the
+  session and its `Touch` cookie, before replacing an existing session. If a later rotation is too
+  large to fit, the session update fails and the user may need to sign in again.
+  A session too large for both `Refresh` slots keeps one and overwrites it on
+  each refresh. If two refreshes overlap and their responses arrive out of
+  order, only the worker that wrote the newer one can recover it.
 - **Sliding expiry (`Touch`)** uses up to **448 bytes per slot**.
 - **Pending login transactions (`Verification.0`..`.2`)**: up to **4 KiB
   (4,096 bytes)** combined (**1,364 bytes** per slot, including sealing overhead
   and PKCE/nonce/state claims—roughly ~450 characters of `returnTo` URL per slot
   with default names). When a longer `returnTo` URL exceeds the slot budget, the
-  SDK gracefully falls back to the pathname without query/fragment (or `/` if
-  the path alone is too long) instead of failing login. While a session is
-  signed in, pending logins also leave room for the session's `Touch` overlay
-  and a rotation-only `Refresh` overlay (refresh tokens up to about 512
-  characters) that it hasn't written yet. If that leaves no room for the new
-  login, the login is still saved without the reserve.
+  SDK gracefully falls back to the pathname without query/fragment (or `/` on
+  the same host if the path alone is too long) instead of failing login. While
+  a session is signed in, pending logins also leave room for the session's
+  `Touch` overlay and both rotation-only `Refresh` overlays (refresh tokens up
+  to about 512 characters each). If that leaves no room for the new login, the
+  SDK holds back less, then clears overlays the session no longer reads. If the
+  login still doesn't fit, it clears the current session's cookies, which may be
+  left over from an expired session, so the user can always sign in.
+- **Completed logins and refreshed tokens take priority** over pending logins:
+  if they don't fit together, the oldest pending logins are dropped.
 - **Failed sliding-expiry writes** don't fail the request: `touch()` returns the
   current session unchanged and logs a warning.
 - **Stateless concurrent logins**: Sequential concurrent logins up to 3 occupy
@@ -892,7 +939,10 @@ If you are upgrading from `@go-mondo/nextjs-auth@2.0.x`, review these changed de
    `auth.getAccessToken()` on the server.
 3. **Exact/segment `publicPaths` matching**: `'/'` now matches only the home
    page, and string paths like `'/pricing'` match only `'/pricing'` and
-   `'/pricing/...'` (not `'/pricing-admin'`).
+   `'/pricing/...'` (not `'/pricing-admin'`). Strings match decoded paths, so
+   `'/über'` and `'/%C3%BCber'` are the same entry. Regular expressions are
+   tested against the decoded path, or its percent-encoded form if the pattern
+   contains a `%`.
 4. **Login redirects and unsafe methods**: `auth.proxy()` now responds with
    `303 See Other` for unauthenticated `GET`/`HEAD` requests and
    `401 Unauthorized` for unauthenticated unsafe methods (`POST`, `PUT`,
@@ -904,7 +954,9 @@ If you are upgrading from `@go-mondo/nextjs-auth@2.0.x`, review these changed de
    rejected after upgrade; users will seamlessly sign in again to obtain bound
    cookies. Check the [cookie budgets](#session-cookies) with representative
    provider tokens before upgrading; base sessions keep the 12 KiB limit from
-   2.x while combined auth cookies stay within 14 KiB.
+   2.x while combined auth cookies stay within 14 KiB. Refresh tokens longer
+   than about 1,000 characters lower the base limit, because login also checks
+   that a refreshed token will fit.
 7. **Trusted hosts for previews and multi-host deployments**: Requests to
    `/auth/login`, `/auth/callback`, and `/auth/logout` must match `baseURL` or
    configured `trustedHosts` (`MONDO_TRUSTED_HOSTS`). Add any preview domains
@@ -916,7 +968,7 @@ If you are upgrading from `@go-mondo/nextjs-auth@2.0.x`, review these changed de
    require same-origin headers and `Content-Type: application/json`, static
    `resource`/`scopes` can no longer be escalated by the browser without
    `allowedResources`/`allowedScopes`, and empty `transform` results fail
-   closed with `403`.
+   closed with `403` (`401` from `/auth/session` when signed out).
 10. **Multi-worker refresh rotation note**: In-process refresh-grant queueing
     coordinates concurrent refreshes within a single worker instance. In
     multi-worker deployments with strict single-use rotating refresh tokens,

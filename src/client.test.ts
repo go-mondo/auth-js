@@ -233,6 +233,42 @@ describe('MondoAuthClient', () => {
     await expect(auth.getSession()).resolves.toBe(session);
   });
 
+  it('matches public paths written in decoded or percent-encoded form', async () => {
+    mockStore(undefined);
+    const auth = createConfiguredAuth();
+    const visit = (path: string, publicPath: string | RegExp) =>
+      auth.proxy(new Request(`https://app.example.com${path}`), {
+        publicPaths: [publicPath],
+      });
+
+    for (const publicPath of [
+      '/über',
+      '/%C3%BCber',
+      '/%c3%bcber/',
+      /^\/über(\/.*)?$/,
+      /^\/%C3%BCber(\/.*)?$/,
+    ]) {
+      for (const path of ['/über', '/%C3%BCber', '/%c3%bcber/team']) {
+        await expect(visit(path, publicPath)).resolves.toBeUndefined();
+      }
+      expect((await visit('/%C3%BCberall', publicPath))?.status).toBe(303);
+    }
+    await expect(visit('/a%20b', '/a b')).resolves.toBeUndefined();
+
+    // An encoded spelling must not slip past an exclusion, however it is written.
+    for (const [path, publicPath] of [
+      ['/%61dmin', /^\/(?!admin)/],
+      ['/%C3%BCber', /^\/(?!über)/],
+      ['/%c3%bcber', /^\/(?!%C3%BCber)/],
+      ['/%61dmin', /^\/(?!%C3%BCber|admin)/],
+      // An encoded separator or dot segment in an entry never widens it.
+      ['/a/b', '/a%2Fb'],
+      ['/admin', '/x/%2e%2e/admin'],
+    ] as const) {
+      expect((await visit(path, publicPath))?.status).toBe(303);
+    }
+  });
+
   it('blocks percent-encoded path traversal and empty publicPaths entries in proxy', async () => {
     mockStore(undefined);
     const auth = createConfiguredAuth();

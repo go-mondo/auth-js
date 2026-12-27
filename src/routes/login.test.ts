@@ -85,12 +85,14 @@ describe('loginHandlerFactory', () => {
     )(new Request('https://preview.example.com/auth/login'));
 
     expect(mocks.cookieFactory).toHaveBeenCalledWith();
-    expect(transactionStore.save).toHaveBeenCalledWith({
+    expect(transactionStore.save.mock.calls[0]?.[0]).toEqual({
       code_verifier: 'verifier',
       max_age: 300,
       nonce: 'nonce',
       response_mode: 'query',
       return_to: '/profile',
+      // Differs from the configured scope, so the callback needs it.
+      scope: 'openid email',
       state: 'state',
     });
     expect(mocks.buildAuthorizationUrl).toHaveBeenCalledWith(
@@ -120,7 +122,7 @@ describe('loginHandlerFactory', () => {
       new Request('https://app.example.com/auth/login'),
     );
 
-    expect(transactionStore.save).toHaveBeenCalledWith(
+    expect(transactionStore.save.mock.calls[0]?.[0]).toEqual(
       expect.objectContaining({ max_age: 0 }),
     );
     expect(mocks.buildAuthorizationUrl).toHaveBeenCalledWith(
@@ -163,7 +165,7 @@ describe('loginHandlerFactory', () => {
       new Request('https://app.example.com/auth/login?returnTo=/settings'),
     );
 
-    expect(transactionStore.save).toHaveBeenCalledWith(
+    expect(transactionStore.save.mock.calls[0]?.[0]).toEqual(
       expect.objectContaining({
         return_to: 'https://app.example.com/settings',
       }),
@@ -180,7 +182,7 @@ describe('loginHandlerFactory', () => {
       ),
     );
 
-    expect(transactionStore.save).toHaveBeenCalledWith(
+    expect(transactionStore.save.mock.calls[0]?.[0]).toEqual(
       expect.objectContaining({
         return_to: 'https://app.example.com',
       }),

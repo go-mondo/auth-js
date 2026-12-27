@@ -148,7 +148,8 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
         await new Promise((resolve) => setTimeout(resolve, 0));
         expect(observer.getCurrentResult().data).toEqual(fresh);
         expect(events).not.toHaveBeenCalled();
-        expect(signal.aborted).toBe(true);
+        // A token response may carry a rotated refresh token: never abort it.
+        expect(signal?.aborted).toBe(kind === 'profile' ? true : undefined);
         expect(caller.signal.aborted).toBe(false);
       } finally {
         off();
@@ -156,6 +157,152 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
       }
     },
   );
+
+  it('lets a token request finish when its component unmounts and reuses it on remount', async () => {
+    let release!: (response: Response) => void;
+    const fetch = vi.fn(
+      (_url: string, _init?: RequestInit) =>
+        new Promise<Response>((resolve) => {
+          release = resolve;
+        }),
+    );
+    vi.stubGlobal('fetch', fetch);
+    useAccessToken();
+    const first = observerForLastHook();
+    first.subscribe(() => {})();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0]?.[1]?.signal ?? undefined).toBeUndefined();
+
+    useAccessToken();
+    const second = observerForLastHook();
+    const stop = second.subscribe(() => {});
+    try {
+      release(Response.json(aliceToken));
+      await vi.waitFor(() =>
+        expect(second.getCurrentResult().data).toEqual(aliceToken),
+      );
+      expect(fetch).toHaveBeenCalledTimes(1);
+    } finally {
+      stop();
+    }
+  });
+
+  it.each(['resumed', 'signed-out'] as const)(
+    'rechecks a profile cleared by an unconfirmed logout once the pending window ends (%s)',
+    async (outcome) => {
+      vi.useFakeTimers();
+      const fetch = vi.fn(async () => Response.json({ user: alice }));
+      vi.stubGlobal('fetch', fetch);
+      useUserProfile({ staleTime: 300_000 });
+      const profile = observerForLastHook();
+      try {
+        const stop = profile.subscribe(() => {});
+        await vi.advanceTimersByTimeAsync(0);
+        expect(profile.getCurrentResult().data).toEqual(alice);
+
+        onLogoutFormSubmit();
+        // The outgoing account stays hidden while the logout is pending.
+        await profile.refetch();
+        expect(profile.getCurrentResult().data).toBeUndefined();
+        expect(fetch).toHaveBeenCalledTimes(2);
+
+        if (outcome === 'signed-out') {
+          fetch.mockImplementation(async () =>
+            Response.json({ error: 'SessionNotFound' }, { status: 401 }),
+          );
+        }
+        await vi.advanceTimersByTimeAsync(11_000);
+        expect(fetch).toHaveBeenCalledTimes(3);
+        expect(profile.getCurrentResult().data).toEqual(
+          outcome === 'resumed' ? alice : undefined,
+        );
+
+        // One recheck settles it either way.
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(fetch).toHaveBeenCalledTimes(3);
+        stop();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it('fetches a token again after an unconfirmed logout', async () => {
+    vi.useFakeTimers();
+    const fetch = vi.fn(async () => Response.json(aliceToken));
+    vi.stubGlobal('fetch', fetch);
+    useAccessToken({ staleTime: 300_000 });
+    const token = observerForLastHook();
+    try {
+      const stop = token.subscribe(() => {});
+      await vi.advanceTimersByTimeAsync(0);
+      expect(token.getCurrentResult().data).toEqual(aliceToken);
+
+      onLogoutFormSubmit();
+      expect(token.getCurrentResult().data).toBeUndefined();
+      expect(fetch).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(11_000);
+      expect(token.getCurrentResult().data).toEqual(aliceToken);
+      expect(fetch).toHaveBeenCalledTimes(2);
+
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('rechecks a profile first mounted while a logout is pending', async () => {
+    vi.useFakeTimers();
+    const fetch = vi.fn(async () => Response.json({ user: alice }));
+    vi.stubGlobal('fetch', fetch);
+    onLogoutFormSubmit();
+    vi.advanceTimersByTime(1_000);
+    useUserProfile({ staleTime: 300_000 });
+    const profile = observerForLastHook();
+    try {
+      const stop = profile.subscribe(() => {});
+      await vi.advanceTimersByTimeAsync(0);
+      expect(profile.getCurrentResult().data).toBeUndefined();
+      expect(fetch).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(profile.getCurrentResult().data).toEqual(alice);
+
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not recheck a profile whose sign-out the server confirmed', async () => {
+    vi.useFakeTimers();
+    const fetch = vi.fn(async () => Response.json({ user: alice }));
+    vi.stubGlobal('fetch', fetch);
+    useUserProfile({ staleTime: 300_000 });
+    const profile = observerForLastHook();
+    try {
+      const stop = profile.subscribe(() => {});
+      await vi.advanceTimersByTimeAsync(0);
+
+      onLogoutFormSubmit();
+      fetch.mockImplementation(async () =>
+        Response.json({ error: 'SessionNotFound' }, { status: 401 }),
+      );
+      await profile.refetch();
+      expect(fetch).toHaveBeenCalledTimes(2);
+
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it.each(['profile', 'token'] as const)(
     'honors caller cancellation before a late %s response can invalidate the session',
@@ -1331,13 +1478,12 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
           ...(source === 'hook' && { placeholderData: keepPreviousData }),
           staleTime: Infinity,
         });
-      vi.stubGlobal('fetch', async (url: string, init: RequestInit) =>
+      let finish = () => {};
+      vi.stubGlobal('fetch', async (url: string) =>
         url === '/auth/session'
           ? new Response(null, { status: 401 })
-          : new Promise<Response>((_, reject) => {
-              init.signal?.addEventListener('abort', () =>
-                reject(init.signal?.reason),
-              );
+          : new Promise<Response>((resolve) => {
+              finish = () => resolve(new Response(null, { status: 500 }));
             }),
       );
       render(1);
@@ -1353,6 +1499,7 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
         expect(observer.getCurrentResult().data).toBeUndefined();
         expect(observer.getCurrentResult().isPlaceholderData).toBe(false);
       } finally {
+        finish();
         stop();
       }
     },
@@ -1884,7 +2031,6 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
     const now = Math.floor(Date.now() / 1000);
     const resource = 'https://api.example.com/workspaces/shared';
     let tokenFetchCount = 0;
-    const seenSignals: Array<AbortSignal | undefined> = [];
 
     const storageHandlers: Array<(e: StorageEvent) => void> = [];
     const channels: Array<{
@@ -1927,9 +2073,8 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
       localStorage: { setItem: vi.fn() },
     });
 
-    const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
+    const fetchMock = vi.fn(() => {
       tokenFetchCount += 1;
-      seenSignals.push(init?.signal ?? undefined);
       const count = tokenFetchCount;
       return Promise.resolve({
         ok: true,
@@ -1971,7 +2116,6 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
       );
     });
     expect(tokenFetchCount).toBe(1);
-    expect(seenSignals[0]).toBeInstanceOf(AbortSignal);
 
     // Deliver the SAME remote identity-change event over BOTH BroadcastChannel and storage!
     const sharedPayload = {

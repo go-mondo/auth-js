@@ -322,13 +322,11 @@ function userProfileFromResponse<UserClaims extends Claims>(
     return undefined;
   }
 
-  if ('user' in payload) {
-    return isRecord(payload.user)
-      ? (payload.user as UserProfile<UserClaims>)
-      : undefined;
-  }
-
-  return payload as UserProfile<UserClaims>;
+  const profile = 'user' in payload ? payload.user : payload;
+  // An object with no claims names nobody, so it can't mean "signed in".
+  return isRecord(profile) && Object.keys(profile).length > 0
+    ? (profile as UserProfile<UserClaims>)
+    : undefined;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

@@ -136,6 +136,60 @@ export function resolveTrustedRequestOrigin(
 }
 
 /**
+ * Resolves the trusted public origin a request was made to.
+ *
+ * Servers behind a reverse proxy, including `next start`, build `request.url`
+ * from their own bind address. When that isn't a trusted origin, the forwarded
+ * host is used instead, but only if it is trusted itself: a forged header can
+ * select nothing beyond `config.baseURL` and `config.trustedHosts`.
+ */
+export function resolveTrustedPublicOrigin(
+  config: Config,
+  req: Request,
+): string | undefined {
+  const direct = resolveTrustedRequestOrigin(config, req.url);
+  if (direct) return direct;
+
+  const protocol =
+    firstForwardedValue(req.headers.get('x-forwarded-proto')) ??
+    new URL(req.url).protocol.slice(0, -1);
+  if (protocol !== 'https' && protocol !== 'http') return undefined;
+
+  for (const header of ['x-forwarded-host', 'host']) {
+    const host = firstForwardedValue(req.headers.get(header));
+    // Only `host[:port]`: anything else could move the origin being checked.
+    if (!host || !/^[a-z0-9.\-_:[\]]+$/i.test(host)) continue;
+    const origin = resolveTrustedRequestOrigin(config, `${protocol}://${host}`);
+    if (origin) return origin;
+  }
+  return undefined;
+}
+
+/**
+ * Returns `req` addressed to its trusted public origin, so route handlers
+ * validate and build URLs from one origin. Returned unchanged when `req.url` is
+ * already trusted, or when no trusted origin can be found (handlers then
+ * reject it).
+ */
+export function toPublicRequest(config: Config, req: Request): Request {
+  const origin = resolveTrustedPublicOrigin(config, req);
+  const url = new URL(req.url);
+  if (!origin || origin === url.origin) return req;
+
+  return new Request(`${origin}${url.pathname}${url.search}`, {
+    method: req.method,
+    headers: req.headers,
+    signal: req.signal,
+    ...(req.body ? { body: req.body, duplex: 'half' } : {}),
+  } as RequestInit);
+}
+
+/** Proxies append to forwarded headers; the first value is the client's. */
+function firstForwardedValue(header: string | null): string | undefined {
+  return header?.split(',', 1)[0]?.trim().toLowerCase() || undefined;
+}
+
+/**
  * Verifies that a state-changing request (`POST`) originated from a trusted
  * application origin rather than a cross-site or untrusted same-site page.
  */

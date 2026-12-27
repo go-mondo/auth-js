@@ -22,7 +22,6 @@ import {
   subscribeAuthStateChange,
 } from './auth-sync';
 import {
-  authQueryRequest,
   useAuthQuerySync,
   useAuthResult,
   useAuthSelectionOptions,
@@ -125,9 +124,11 @@ export async function fetchAccessToken(
   return fetchAccessTokenInternal(options);
 }
 
+// `throwIfCancelled` drops the result of a request that was left to finish.
 async function fetchAccessTokenInternal(
   options: FetchAccessTokenOptions,
   source?: AuthStateChangeSource,
+  throwIfCancelled = () => options.request?.signal?.throwIfAborted(),
 ): Promise<AccessTokenResult> {
   const {
     refresh,
@@ -164,7 +165,7 @@ async function fetchAccessTokenInternal(
       method: body ? 'POST' : request?.method,
     });
 
-    request?.signal?.throwIfAborted();
+    throwIfCancelled();
     if (!isCurrentAuthGeneration(startGeneration)) {
       throw createSupersededTokenError();
     }
@@ -172,7 +173,7 @@ async function fetchAccessTokenInternal(
     if (!response.ok) {
       const { status, rawError, message } =
         await getFetchAccessTokenErrorDetails(response);
-      request?.signal?.throwIfAborted();
+      throwIfCancelled();
       if (!isCurrentAuthGeneration(startGeneration)) {
         throw createSupersededTokenError();
       }
@@ -188,7 +189,7 @@ async function fetchAccessTokenInternal(
     }
 
     const token = (await response.json()) as AccessTokenResult;
-    request?.signal?.throwIfAborted();
+    throwIfCancelled();
     if (
       startedDuringLogout ||
       isLogoutPending() ||
@@ -216,7 +217,8 @@ function createSupersededTokenError(): FetchAccessTokenError {
  *
  * Cached tokens are kept only in memory, expire from the returned `expiresAt`
  * value, share one in-flight `/auth/access-token` request across concurrent
- * callers, never let a pending request started before `clear`/`clearAll`
+ * callers, let that request finish when a caller's `request.signal` aborts
+ * (its response may carry a rotated refresh token), never let a pending request started before `clear`/`clearAll`
  * repopulate a cleared cache, and automatically clear when logout, terminal
  * session failures, or identity change events occur in this or another tab.
  */
@@ -244,38 +246,16 @@ export function createAccessTokenProvider(
   };
   const unsubscribe = subscribeAuthCache(syncGeneration);
 
-  const loadAccessToken = (
-    options: FetchAccessTokenOptions,
-    callerSignal?: AbortSignal | null,
-  ) => {
+  const loadAccessToken = (options: FetchAccessTokenOptions) => {
     const key = getAccessTokenCacheKey(options);
     const startGlobalGeneration = globalGeneration;
     const startKeyGeneration = keyGenerations.get(key) ?? 0;
     const startAuthGeneration = getAuthGeneration();
-    const controller =
-      typeof AbortController !== 'undefined'
-        ? new AbortController()
-        : undefined;
-    const sharedOptions: FetchAccessTokenOptions = {
-      ...options,
-      ...(options.request || controller
-        ? {
-            request: {
-              ...options.request,
-              signal: controller?.signal,
-            },
-          }
-        : {}),
-    };
-    const entry: AccessTokenCacheEntry & {
-      controller?: AbortController;
-      waiters?: number;
-    } = {
-      controller,
-      waiters: 0,
-    };
 
-    const promise = fetchAccessToken(sharedOptions).then(
+    const promise = fetchAccessToken({
+      ...options,
+      request: detachRequest(options.request),
+    }).then(
       (token) => {
         const isCurrentGeneration =
           globalGeneration === startGlobalGeneration &&
@@ -309,13 +289,8 @@ export function createAccessTokenProvider(
       },
     );
 
-    entry.promise = promise;
-    entries.set(key, entry);
-    return attachWaiter(entry, callerSignal, () => {
-      if (entries.get(key) === entry) {
-        entries.delete(key);
-      }
-    });
+    entries.set(key, { promise, startedAt: Date.now() });
+    return promise;
   };
 
   return {
@@ -331,12 +306,7 @@ export function createAccessTokenProvider(
       }
 
       const key = getAccessTokenCacheKey(mergedOptions);
-      const entry = entries.get(key) as
-        | (AccessTokenCacheEntry & {
-            controller?: AbortController;
-            waiters?: number;
-          })
-        | undefined;
+      const entry = entries.get(key);
 
       if (
         mergedOptions.refresh !== true &&
@@ -346,19 +316,15 @@ export function createAccessTokenProvider(
         return Promise.resolve(entry.token);
       }
 
-      if (
+      const shared =
         mergedOptions.refresh !== true &&
-        entry?.promise &&
-        !entry.controller?.signal.aborted
-      ) {
-        return attachWaiter(entry, callerSignal, () => {
-          if (entries.get(key) === entry) {
-            entries.delete(key);
-          }
-        });
-      }
-
-      return loadAccessToken(mergedOptions, callerSignal);
+        Date.now() - (entry?.startedAt ?? 0) < SHARED_REQUEST_MAX_AGE_MS
+          ? entry?.promise
+          : undefined;
+      return rejectOnAbort(
+        shared ?? loadAccessToken(mergedOptions),
+        callerSignal,
+      );
     },
 
     clear(options) {
@@ -443,17 +409,28 @@ export function useAccessToken<
   const result = useQuery({
     queryKey: resolvedQueryKey,
     queryFn: async (context?: { signal?: AbortSignal }) => {
-      const mergedRequest = authQueryRequest(request, context?.signal);
-      return fetchAccessTokenInternal(
-        {
-          refresh,
-          refreshBeforeExpiresIn,
-          request: mergedRequest,
-          resource,
-          route,
-          scopes,
-        },
-        { queryClient, queryHash },
+      const callerSignal = request?.signal;
+      callerSignal?.throwIfAborted();
+      return rejectOnAbort(
+        fetchAccessTokenInternal(
+          {
+            refresh,
+            refreshBeforeExpiresIn,
+            request: detachRequest(request),
+            resource,
+            route,
+            scopes,
+          },
+          { queryClient, queryHash },
+          () => {
+            callerSignal?.throwIfAborted();
+            // Read TanStack's signal only once a response is here. Reading it
+            // earlier makes an unmount cancel the query, and the next mount
+            // would then spend the same refresh token a second time.
+            context?.signal?.throwIfAborted();
+          },
+        ),
+        callerSignal,
       );
     },
     ...queryOptions,
@@ -498,6 +475,8 @@ function getRequestBody(options: GetAccessTokenOptions) {
 type AccessTokenCacheEntry = {
   token?: AccessTokenResult;
   promise?: Promise<AccessTokenResult>;
+  /** When `promise` was requested, in epoch milliseconds. */
+  startedAt?: number;
 };
 
 function mergeFetchAccessTokenOptions(
@@ -607,62 +586,36 @@ function abortErrorFromSignal(signal: AbortSignal): unknown {
   return error;
 }
 
-function attachWaiter(
-  entry: AccessTokenCacheEntry & {
-    controller?: AbortController;
-    waiters?: number;
-  },
-  signal?: AbortSignal | null,
-  onAllAborted?: () => void,
-): Promise<AccessTokenResult> {
-  const shared = entry.promise;
-  if (!shared) {
-    return Promise.reject(new Error('No in-flight access token request.'));
-  }
+/**
+ * How long new callers join an in-flight token request. Nothing aborts these
+ * requests, so without a limit one that stalls would block every retry.
+ */
+const SHARED_REQUEST_MAX_AGE_MS = 30_000;
 
-  entry.waiters = (entry.waiters ?? 0) + 1;
+/**
+ * Drops the signal, so nothing aborts a request that may rotate the session's
+ * refresh token. The browser would discard the cookie holding the new one.
+ */
+function detachRequest(
+  request: RequestInit | undefined,
+): RequestInit | undefined {
+  if (!request?.signal) return request;
+  const { signal: _signal, ...detached } = request;
+  return detached;
+}
 
-  if (!signal) {
-    return shared.finally(() => {
-      entry.waiters = Math.max(0, (entry.waiters ?? 1) - 1);
-    });
-  }
+/** Rejects once `signal` aborts, leaving `request` itself to finish. */
+function rejectOnAbort<T>(
+  request: Promise<T>,
+  signal: AbortSignal | null | undefined,
+): Promise<T> {
+  if (!signal) return request;
 
-  return new Promise<AccessTokenResult>((resolve, reject) => {
-    let settled = false;
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      entry.waiters = Math.max(0, (entry.waiters ?? 1) - 1);
-      if (entry.waiters === 0) {
-        void shared.catch(() => {});
-        onAllAborted?.();
-        entry.controller?.abort(signal.reason);
-      }
-      reject(abortErrorFromSignal(signal));
-    };
-
-    if (signal.aborted) {
-      onAbort();
-      return;
-    }
-
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(abortErrorFromSignal(signal));
+    const settle = () => signal.removeEventListener('abort', onAbort);
     signal.addEventListener('abort', onAbort, { once: true });
-    shared.then(
-      (token) => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener('abort', onAbort);
-        entry.waiters = Math.max(0, (entry.waiters ?? 1) - 1);
-        resolve(token);
-      },
-      (error) => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener('abort', onAbort);
-        entry.waiters = Math.max(0, (entry.waiters ?? 1) - 1);
-        reject(error);
-      },
-    );
+    request.then(resolve, reject).finally(settle);
+    if (signal.aborted) onAbort();
   });
 }

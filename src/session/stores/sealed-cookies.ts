@@ -74,6 +74,8 @@ export const LOGIN_TRANSACTION_RESERVE_BYTES = 960;
  * @param pairs - Cookies already in the request's `Cookie` header.
  * @param prefix - The session cookie name.
  * @param reserve - Which overlays/transactions to hold room for.
+ * `refreshSlots` is how many of the two alternating `Refresh` slots to hold
+ * room for (1 by default, for a caller about to write the other).
  */
 export function withOverlayReserves(
   pairs: ReadonlyArray<{ name: string; value: string }>,
@@ -81,6 +83,7 @@ export function withOverlayReserves(
   reserve: {
     touch: boolean;
     refresh: boolean | number;
+    refreshSlots?: 1 | 2;
     transaction?: { name: string; bytes?: number };
   },
 ): Array<{ name: string; value: string }> {
@@ -105,25 +108,18 @@ export function withOverlayReserves(
         ? REFRESH_ROTATION_RESERVE_BYTES
         : 0;
   if (refreshReserveBytes > 0) {
-    const existingRefreshIndex = result.findIndex(
-      ({ name, value }) => value.length > 0 && isSlot('Refresh', name),
-    );
-    if (existingRefreshIndex === -1) {
-      result.push(placeholder(`${prefix}.Refresh.0`, refreshReserveBytes));
-    } else {
-      const existing = result[existingRefreshIndex] as {
-        name: string;
-        value: string;
-      };
-      if (
-        existing.name.length + 1 + existing.value.length <
-        refreshReserveBytes
-      ) {
-        result[existingRefreshIndex] = placeholder(
-          existing.name,
-          refreshReserveBytes,
-        );
+    let held = 0;
+    for (const [index, { name, value }] of result.entries()) {
+      if (value.length === 0 || !isSlot('Refresh', name)) continue;
+      held += 1;
+      if (name.length + 1 + value.length < refreshReserveBytes) {
+        result[index] = placeholder(name, refreshReserveBytes);
       }
+    }
+    for (; held < (reserve.refreshSlots ?? 1); held++) {
+      result.push(
+        placeholder(`${prefix}.Refresh.${held}`, refreshReserveBytes),
+      );
     }
   }
   if (reserve.transaction) {

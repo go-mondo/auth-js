@@ -1,3 +1,5 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AUTH_SYNC_CHANNEL_NAME,
@@ -321,5 +323,21 @@ describe('auth-sync cross-tab invalidation', () => {
 
     unsubBad();
     unsubGood();
+  });
+
+  it('does not keep a Node process alive while subscribed', async () => {
+    const module = new URL('./auth-sync.ts', import.meta.url).href;
+    const { stdout } = await promisify(execFile)(
+      process.execPath,
+      [
+        '--input-type=module',
+        '--eval',
+        `import { subscribeAuthStateChange } from ${JSON.stringify(module)};
+        subscribeAuthStateChange(() => {});
+        console.log(typeof BroadcastChannel);`,
+      ],
+      { timeout: 4000 },
+    );
+    expect(stdout.trim()).toBe('function');
   });
 });

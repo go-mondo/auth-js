@@ -41,6 +41,75 @@ describe('sessionHandlerFactory', () => {
     expect(response.headers.get('cache-control')).toBe(NO_STORE_CACHE_CONTROL);
   });
 
+  it('passes undefined to transform when signed out and returns its response', async () => {
+    mockStore(undefined);
+    const transform = vi.fn((session: Session | undefined) => ({
+      user: session?.user ?? null,
+    }));
+
+    const response = await handler({ transform })(
+      new Request('https://app.example.com'),
+    );
+
+    expect(transform).toHaveBeenCalledExactlyOnceWith(undefined);
+    expect(response.status).toBe(200);
+    expect(response.headers.get('cache-control')).toBe(NO_STORE_CACHE_CONTROL);
+    await expect(response.json()).resolves.toEqual({ user: null });
+  });
+
+  it('returns a 401 when signed out and transform returns nothing', async () => {
+    for (const empty of [undefined, null, false, '', {}]) {
+      mockStore(undefined);
+      const response = await handler({ transform: () => empty })(
+        new Request('https://app.example.com'),
+      );
+      expect(response.status).toBe(401);
+      await expect(response.json()).resolves.toMatchObject({
+        error: 'SessionNotFound',
+      });
+    }
+  });
+
+  it('returns a 401 when a signed-out projection has no JSON properties', async () => {
+    const transforms = [
+      (session: Session | undefined) => ({ user: session?.user }),
+      (session: Session | undefined) => ({
+        id: session?.user.sub,
+        tenant: session?.user.tnt,
+      }),
+    ];
+    for (const transform of transforms) {
+      mockStore(undefined);
+      const signedOut = await handler({ transform })(
+        new Request('https://app.example.com'),
+      );
+      expect(signedOut.status).toBe(401);
+
+      mockStore(createSession());
+      const signedIn = await handler({ transform })(
+        new Request('https://app.example.com'),
+      );
+      expect(signedIn.status).toBe(200);
+    }
+  });
+
+  it('accepts same-origin requests forwarded by a trusted reverse proxy', async () => {
+    mockStore(createSession());
+    const forwarded = (host: string) =>
+      handler()(
+        new Request('https://localhost:3000/auth/session', {
+          headers: {
+            'sec-fetch-site': 'same-origin',
+            'x-forwarded-host': host,
+            'x-forwarded-proto': 'https',
+          },
+        }),
+      );
+
+    expect((await forwarded('app.example.com')).status).toBe(200);
+    expect((await forwarded('evil.example.com')).status).toBe(403);
+  });
+
   it('returns only safe user fields and timestamps when access, refresh, and ID tokens are present', async () => {
     const session = createSession();
     const store = mockStore(session);

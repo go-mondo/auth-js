@@ -163,6 +163,29 @@ export function isLogoutPendingForSubject(subject: string | null): boolean {
 }
 
 /**
+ * Runs `callback` if the current pending logout times out with no answer from
+ * the server and no later auth event.
+ *
+ * @returns A function that cancels it, or `undefined` when none is pending.
+ */
+export function onPendingLogoutExpired(
+  callback: () => void,
+): (() => void) | undefined {
+  const generation = getAuthGeneration();
+  if (!logoutPending) return undefined;
+  const timer: ReturnType<typeof setTimeout> & { unref?: () => void } =
+    setTimeout(
+      () => {
+        if (getExpiredPendingLogoutSince(generation)) callback();
+      },
+      // Timers can fire slightly early by the wall clock.
+      logoutPending.expiresAt - Date.now() + 50,
+    );
+  timer.unref?.();
+  return () => clearTimeout(timer);
+}
+
+/**
  * Marks any in-flight logout as completed (for example after the server
  * confirms `401` or a different user signs in), advancing `authGeneration`
  * on the pending -> confirmed transition so delayed requests started during
@@ -658,6 +681,8 @@ function attachCrossTabListeners(): void {
       channel.onmessage = (messageEvent: MessageEvent<unknown>) => {
         handleRemotePayload(messageEvent.data);
       };
+      // Node counts an open channel as pending work and would never exit.
+      (channel as BroadcastChannel & { unref?: () => void }).unref?.();
     } catch {
       channel = undefined;
     }

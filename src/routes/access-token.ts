@@ -1,9 +1,11 @@
 import type { MondoInstance } from '../core/instance';
 import { AccessTokenError, AccessTokenErrorCode } from '../errors/access-token';
 import { ConfigError } from '../errors/config';
+import { isEmptyProjection } from '../http/projection';
 import {
   isLoopbackHost,
   NO_STORE_CACHE_CONTROL,
+  toPublicRequest,
   verifySameOriginGetRequest,
   verifySameOriginRequest,
 } from '../http/url';
@@ -128,7 +130,8 @@ export const accessTokenHandlerFactory =
       explicitAllowedScopeSet ??
       (staticScopeList.length > 0 ? new Set(staticScopeList) : undefined);
 
-    return async (req: Request): Promise<Response> => {
+    return async (request: Request): Promise<Response> => {
+      const req = toPublicRequest(instance.config, request);
       if (req.method !== 'GET' && req.method !== 'POST') {
         return new Response(null, {
           status: 405,
@@ -592,27 +595,6 @@ function getResourceError(
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
-}
-
-function isEmptyProjection(value: unknown): boolean {
-  if (
-    value === undefined ||
-    value === null ||
-    value === false ||
-    value === ''
-  ) {
-    return true;
-  }
-
-  if (
-    typeof value === 'object' &&
-    !Array.isArray(value) &&
-    Object.keys(value).length === 0
-  ) {
-    return true;
-  }
-
-  return false;
 }
 
 function hasControlCharacter(value: string): boolean {

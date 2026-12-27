@@ -6,6 +6,7 @@ import { type CookieStore, HttpCookieStore } from '../../http/cookies';
 import { createTestConfig, testSecret } from '../../test-utils';
 import { transactionStoreFactory } from '../../transactions/store';
 import { fromTokenEndpointResponse, Session, toPublicSession } from '../model';
+import type { Claims } from '../types';
 import { epoch } from '../utils';
 import { computeOverlayBinding, overlayState } from './overlay-state';
 import {
@@ -413,6 +414,26 @@ describe('NewStatelessSessionStore', () => {
     expect(jar.writes).toHaveLength(0);
     expect((await createStore(jar).get())?.authorization?.refreshToken).toBe(
       'working',
+    );
+  });
+
+  it('rejects a refresh token that could never be saved beside the session', async () => {
+    const jar = new Jar();
+    const store = createStore(jar);
+    await store.set(createSession({ accessToken: 'usable-token' }));
+    const before = jar.getAll();
+
+    // Both fit their own limits, but not one Cookie header.
+    const session = createSession({
+      accessToken: 'a'.repeat(3000),
+      refreshToken: 'r'.repeat(1700),
+    });
+    session.authentication = { idToken: 'i'.repeat(2900) };
+    await expect(store.set(session)).rejects.toThrow(/refresh token/);
+
+    expect(jar.getAll()).toEqual(before);
+    expect((await store.get())?.authorization?.accessToken).toBe(
+      'usable-token',
     );
   });
 
@@ -924,24 +945,21 @@ describe('NewStatelessSessionStore', () => {
     expect(toPublicSession(afterTouch)).not.toHaveProperty('extensions');
   });
 
-  it('rejects writing a replacement session when combined with remaining pending transaction cookies it exceeds the auth Cookie header budget', async () => {
+  it('clears unusable transaction cookies that would keep a replacement session from fitting', async () => {
     const jar = new Jar();
-    // Two large legacy/remaining pending login transaction cookies (~7,600 bytes).
+    // Two large unreadable login transaction cookies (~7,600 bytes).
     jar.set('__Host-Mondo.Verification.0', 't'.repeat(3800));
     jar.set('__Host-Mondo.Verification.1', 't'.repeat(3800));
-    jar.writes.length = 0;
 
     const store = createStore(jar);
-    const largeSession = createSession({
-      // Session alone fits under 7 KiB (~6.9 KiB), but combined with the two
-      // remaining transaction cookies exceeds the 14 KiB auth Cookie header budget.
-      accessToken: 'r'.repeat(4000),
-    });
+    await store.set(createSession({ accessToken: 'r'.repeat(4000) }));
 
-    await expect(store.set(largeSession)).rejects.toThrow(
-      /combined with pending login cookies/i,
+    expect((await store.get())?.authorization?.accessToken).toBe(
+      'r'.repeat(4000),
     );
-    expect(jar.writes).toEqual([]);
+    expect(cookiePairsHeaderBytes(jar.getAll())).toBeLessThanOrEqual(
+      AUTH_COOKIE_HEADER_LIMIT_BYTES,
+    );
   });
 
   it('does not double-count a transaction cookie already cleared on the same HttpCookieStore response', async () => {
@@ -1464,6 +1482,362 @@ describe('overlay headroom', () => {
     expect(cookiePairsHeaderBytes(jar.getAll())).toBeLessThanOrEqual(
       AUTH_COOKIE_HEADER_LIMIT_BYTES,
     );
+  });
+
+  function login(state: string, returnToLength = 300) {
+    return {
+      state: state.repeat(43),
+      nonce: 'n'.repeat(43),
+      code_verifier: 'v'.repeat(43),
+      return_to: `https://app.example.com/reports?filters=${'f'.repeat(returnToLength)}`,
+    };
+  }
+
+  async function refresh(
+    store: NewStatelessSessionStore<Claims>,
+    refreshToken: string,
+    accessToken = 'x'.repeat(4200),
+  ) {
+    const session = await store.get();
+    if (!session?.authorization) throw new Error('Expected a session');
+    session.authorization = {
+      ...session.authorization,
+      accessToken,
+      refreshToken,
+    };
+    await store.updateAuthorization(session);
+  }
+
+  const refreshNames = (jar: Jar) =>
+    jar.names().filter((name) => name.startsWith(NAMES.refresh));
+
+  it('replaces the old session cookies when they leave no room for a login', async () => {
+    const config = createTestConfig();
+    const jar = new Jar();
+    const store = new NewStatelessSessionStore(config, () => jar);
+    const session = createSession({
+      accessToken: 'a'.repeat(4200),
+      refreshToken: 'r'.repeat(500),
+    });
+    session.authentication = { idToken: 'i'.repeat(2700) };
+    await store.set(session);
+    await store.touch();
+    await refresh(store, 's'.repeat(500));
+    await refresh(store, 't'.repeat(500));
+    expect(cookiePairsHeaderBytes(jar.getAll())).toBeGreaterThan(13_800);
+
+    // A login that could never fit leaves the session alone.
+    const transactions = transactionStoreFactory(config, jar);
+    const before = jar.getAll();
+    await expect(
+      transactions.save({ ...login('z'), nonce: 'n'.repeat(4000) }),
+    ).rejects.toThrow(/login transaction cookie needs/);
+    expect(jar.getAll()).toEqual(before);
+
+    jar.writes.length = 0;
+    await transactions.save(login('a'));
+
+    expect(jar.names()).toHaveLength(1);
+    await expect(transactions.consume('a'.repeat(43))).resolves.toMatchObject({
+      status: 'ok',
+      transaction: { return_to: login('a').return_to },
+    });
+    // A browser only drops a cookie cleared with the attributes it was set with.
+    const cleared = jar.writes.filter(({ name }) =>
+      name.startsWith('__Host-Mondo.Authorization'),
+    );
+    expect(cleared.length).toBeGreaterThan(0);
+    for (const { options } of cleared) {
+      expect(options).toMatchObject({
+        ...config.session.cookie,
+        httpOnly: true,
+        maxAge: 0,
+      });
+    }
+  });
+
+  it('drops overlays the session no longer reads before clearing it for a login', async () => {
+    const config = createTestConfig();
+    const jar = new Jar();
+    const store = new NewStatelessSessionStore(config, () => jar);
+    const session = createSession({
+      accessToken: 'a'.repeat(4200),
+      refreshToken: 'r'.repeat(500),
+    });
+    session.authentication = { idToken: 'i'.repeat(2700) };
+    await store.set(session);
+    await store.touch();
+    await refresh(store, 's'.repeat(500));
+    await refresh(store, 't'.repeat(500));
+    expect(cookiePairsHeaderBytes(jar.getAll())).toBeGreaterThan(13_800);
+
+    const transactions = transactionStoreFactory(config, jar);
+    await transactions.save(login('a'), {
+      spareSessionCookies: () => store.spareOverlayNames(jar),
+    });
+
+    expect((await store.get())?.authorization?.refreshToken).toBe(
+      't'.repeat(500),
+    );
+    expect(refreshNames(jar)).toHaveLength(1);
+    expect(cookiePairsHeaderBytes(jar.getAll())).toBeLessThanOrEqual(
+      AUTH_COOKIE_HEADER_LIMIT_BYTES,
+    );
+    await expect(transactions.consume('a'.repeat(43))).resolves.toMatchObject({
+      status: 'ok',
+    });
+    // The session keeps refreshing afterwards.
+    await refresh(store, 'u'.repeat(500));
+    expect((await store.get())?.authorization?.refreshToken).toBe(
+      'u'.repeat(500),
+    );
+  });
+
+  it('saves a rotated refresh token by dropping the oldest pending logins', async () => {
+    const config = createTestConfig();
+    const jar = new Jar();
+    const store = new NewStatelessSessionStore(config, () => jar);
+    const session = createSession({
+      accessToken: 'a'.repeat(3000),
+      refreshToken: 'r'.repeat(500),
+    });
+    session.authentication = { idToken: 'i'.repeat(2000) };
+    await store.set(session);
+    await store.touch();
+    await refresh(store, 's'.repeat(500));
+
+    const transactions = transactionStoreFactory(config, jar);
+    for (const state of ['a', 'b', 'c']) {
+      await transactions.save(login(state));
+    }
+    // Larger than the room a login holds back, so older logins must go.
+    await refresh(store, 't'.repeat(1400));
+
+    expect((await store.get())?.authorization?.refreshToken).toBe(
+      't'.repeat(1400),
+    );
+    expect(cookiePairsHeaderBytes(jar.getAll())).toBeLessThanOrEqual(
+      AUTH_COOKIE_HEADER_LIMIT_BYTES,
+    );
+    await expect(transactions.consume('c'.repeat(43))).resolves.toMatchObject({
+      status: 'ok',
+    });
+  });
+
+  // Accepted at login, but too large for two Refresh cookies beside it.
+  async function nearLimitLogin(
+    refreshToken = 'r'.repeat(500),
+    idTokenLength = 3400,
+  ) {
+    const config = createTestConfig();
+    const jar = new Jar();
+    const store = new NewStatelessSessionStore(config, () => jar);
+    const session = createSession({
+      accessToken: 'a'.repeat(4000),
+      refreshToken,
+    });
+    session.authentication = { idToken: 'i'.repeat(idTokenLength) };
+    await store.set(session);
+    return { config, jar, store };
+  }
+
+  it('can always save the first refresh, after a touch, of a session it accepts', async () => {
+    let accepted = 0;
+    let rejected = 0;
+    for (let length = 900; length <= 1700; length += 40) {
+      // The base cookies hold the token too: keep their size constant.
+      const login = await nearLimitLogin(
+        'r'.repeat(length),
+        3900 - length,
+      ).catch((error: Error) => {
+        expect(error.message).toMatch(/refresh token of this size/);
+        return undefined;
+      });
+      if (!login) {
+        rejected += 1;
+        continue;
+      }
+      accepted += 1;
+      await login.store.touch();
+      await refresh(login.store, 's'.repeat(length));
+      expect((await login.store.get())?.authorization?.refreshToken).toBe(
+        's'.repeat(length),
+      );
+    }
+    expect(accepted).toBeGreaterThan(0);
+    expect(rejected).toBeGreaterThan(0);
+  });
+
+  it('keeps refreshing a session too large for both Refresh cookies', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { jar, store } = await nearLimitLogin();
+    expect(cookiePairsHeaderBytes(jar.getAll())).toBeGreaterThan(12_100);
+
+    for (const letter of 'stuvw') {
+      await refresh(store, letter.repeat(500));
+      expect((await store.get())?.authorization?.refreshToken).toBe(
+        letter.repeat(500),
+      );
+      expect(refreshNames(jar)).toHaveLength(1);
+      // Sliding expiry still has room, even when the refresh came first.
+      await store.touch();
+      expect(cookiePairsHeaderBytes(jar.getAll())).toBeLessThanOrEqual(
+        AUTH_COOKIE_HEADER_LIMIT_BYTES,
+      );
+    }
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it('drops the superseded Refresh cookie when a longer token needs its room', async () => {
+    const { jar, store } = await nearLimitLogin('r'.repeat(40));
+    await store.touch();
+    await refresh(store, 's'.repeat(40));
+    await refresh(store, 't'.repeat(40));
+    expect(refreshNames(jar)).toHaveLength(2);
+
+    await refresh(store, 'u'.repeat(1200));
+
+    expect((await store.get())?.authorization?.refreshToken).toBe(
+      'u'.repeat(1200),
+    );
+    expect(refreshNames(jar)).toHaveLength(1);
+    expect(cookiePairsHeaderBytes(jar.getAll())).toBeLessThanOrEqual(
+      AUTH_COOKIE_HEADER_LIMIT_BYTES,
+    );
+  });
+
+  it("drops an earlier login's Touch cookie when a refresh needs its room", async () => {
+    const config = createTestConfig();
+    const jar = new Jar();
+    const store = new NewStatelessSessionStore(config, () => jar);
+    await store.set(createSession());
+    await store.touch();
+    const slots = await store.replacementSlots(jar);
+
+    // A cross-site `form_post` callback sees none of those cookies, so it
+    // can't clear them.
+    const callback = new Jar();
+    const refreshToken = 'r'.repeat(1220);
+    const session = createSession({
+      accessToken: 'a'.repeat(4000),
+      refreshToken,
+    });
+    session.authentication = { idToken: 'i'.repeat(2340) };
+    Object.assign(overlayState(session), {
+      loginSlots: slots?.slots,
+      previousTag: slots?.previousTag,
+    });
+    await new NewStatelessSessionStore(config, () => callback).set(session);
+    for (const { name, value, options } of callback.writes) {
+      jar.set(name, value, options);
+    }
+
+    await store.touch();
+    const touches = () =>
+      jar.names().filter((name) => name.startsWith(NAMES.touch));
+    expect(touches()).toHaveLength(2);
+
+    await refresh(store, 's'.repeat(1220));
+    expect((await store.get())?.authorization?.refreshToken).toBe(
+      's'.repeat(1220),
+    );
+    expect(touches()).toHaveLength(1);
+  });
+
+  it('recovers the newest token when responses sharing one Refresh cookie arrive out of order', async () => {
+    const { config, jar, store } = await nearLimitLogin();
+    await store.touch();
+    await refresh(store, 's'.repeat(500));
+
+    // Two requests leave with the same cookies; their grants are queued.
+    const respond = async (refreshToken: string, revision: number) => {
+      const response = jar.clone();
+      const worker = new NewStatelessSessionStore(config, () => response);
+      const session = await worker.get();
+      if (!session?.authorization) throw new Error('Expected a session');
+      session.authorization = {
+        ...session.authorization,
+        accessToken: 'x'.repeat(4200),
+        refreshToken,
+      };
+      overlayState(session).grantRevision = revision;
+      return { response, session, worker };
+    };
+    const older = await respond('t'.repeat(500), 2);
+    const newer = await respond('u'.repeat(500), 3);
+    await older.worker.updateAuthorization(older.session);
+    await newer.worker.updateAuthorization(newer.session);
+
+    for (const { response } of [newer, older]) {
+      for (const { name, value, options } of response.writes) {
+        jar.set(name, value, options);
+      }
+    }
+
+    expect(refreshNames(jar)).toHaveLength(1);
+    expect((await store.get())?.authorization?.refreshToken).toBe(
+      'u'.repeat(500),
+    );
+  });
+
+  it('holds room for both Refresh slots when a login is pending', async () => {
+    const config = createTestConfig();
+    const jar = new Jar();
+    const store = new NewStatelessSessionStore(config, () => jar);
+    const session = createSession({
+      accessToken: 'a'.repeat(3000),
+      refreshToken: 'r'.repeat(500),
+    });
+    session.authentication = { idToken: 'i'.repeat(2000) };
+    await store.set(session);
+    await store.touch();
+    await refresh(store, 's'.repeat(500));
+
+    const transactions = transactionStoreFactory(config, jar);
+    for (const state of ['a', 'b', 'c']) {
+      await transactions.save(login(state));
+    }
+    const pending = () =>
+      jar.names().filter((name) => name.includes('.Verification.'));
+    const saved = pending();
+
+    await refresh(store, 't'.repeat(500));
+    await refresh(store, 'u'.repeat(500));
+
+    expect((await store.get())?.authorization?.refreshToken).toBe(
+      'u'.repeat(500),
+    );
+    expect(pending()).toEqual(saved);
+    expect(cookiePairsHeaderBytes(jar.getAll())).toBeLessThanOrEqual(
+      AUTH_COOKIE_HEADER_LIMIT_BYTES,
+    );
+  });
+
+  it('completes a login by dropping the oldest pending logins that keep the session from fitting', async () => {
+    const config = createTestConfig();
+    const jar = new Jar();
+    const transactions = transactionStoreFactory(config, jar);
+    for (const state of ['a', 'b', 'c']) {
+      await transactions.save(login(state));
+    }
+    await transactions.consume('c'.repeat(43));
+
+    const store = new NewStatelessSessionStore(config, () => jar);
+    const session = createSession({ accessToken: 'a'.repeat(4000) });
+    session.authentication = { idToken: 'i'.repeat(3800) };
+    await store.set(session);
+
+    expect(await store.get()).toBeDefined();
+    expect(cookiePairsHeaderBytes(jar.getAll())).toBeLessThanOrEqual(
+      AUTH_COOKIE_HEADER_LIMIT_BYTES,
+    );
+    await expect(transactions.consume('b'.repeat(43))).resolves.toMatchObject({
+      status: 'ok',
+    });
+    await expect(transactions.consume('a'.repeat(43))).resolves.toEqual({
+      status: 'missing',
+    });
   });
 
   it('returns the current session when a touch cannot be written', async () => {

@@ -74,7 +74,8 @@ export type GetAccessToken = (
  * The getter returns the current sealed-cookie access token when it is valid for
  * the requested scopes. If it is expired, explicitly refreshed, or missing the
  * requested scopes, the getter uses the stored refresh token and persists the
- * refreshed authorization payload back to the session cookies.
+ * refreshed authorization payload back to the session cookies. A token for
+ * fewer scopes than the session holds is returned without being stored.
  *
  * When a `resource` is requested, the getter always refreshes and returns the
  * new token without storing it. Only a rotated refresh token is persisted.
@@ -165,13 +166,31 @@ async function refreshAccessToken<UserClaims extends Claims>(
     );
   }
 
+  // Asking for a subset of the session's scopes returns a token that can't
+  // replace the sign-in token, so every later call would refresh again. Renew
+  // the sign-in token instead, unless the caller forced a narrower one.
+  const requestedScopes =
+    options.resource === undefined &&
+    options.refresh !== true &&
+    authorization.scope !== undefined &&
+    hasScopes(authorization.scope, options.scopes)
+      ? undefined
+      : normalizeScopes(options.scopes);
+
   return runRefreshGrant(
     instance,
     authorization.refreshToken,
-    options,
+    { resource: options.resource, scopes: requestedScopes },
     overlayState(session).revision,
     (result) =>
-      commitRefreshGrant(instance, session, authorization, options, result),
+      commitRefreshGrant(
+        instance,
+        session,
+        authorization,
+        options,
+        requestedScopes,
+        result,
+      ),
   );
 }
 
@@ -180,6 +199,7 @@ async function commitRefreshGrant<UserClaims extends Claims>(
   session: Session<UserClaims>,
   authorization: SessionAuthorization,
   options: GetAccessTokenOptions,
+  requestedScopes: string | undefined,
   { tokens, refreshToken, revision, markPersisted }: ProviderGrant,
 ): Promise<AccessTokenResult> {
   const persist = async (
@@ -208,7 +228,6 @@ async function commitRefreshGrant<UserClaims extends Claims>(
   }
 
   const now = epoch();
-  const requestedScopes = normalizeScopes(options.scopes);
   const grantedScope =
     tokens.scope !== undefined
       ? tokens.scope

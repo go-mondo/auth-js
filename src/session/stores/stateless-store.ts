@@ -6,7 +6,10 @@ import {
   isRefreshLineageInvalidated,
   RefreshGrantInvalidatedError,
 } from '../../oauth/refresh-grant-queue';
-import { MAX_CONCURRENT_TRANSACTIONS } from '../../transactions/store';
+import {
+  MAX_CONCURRENT_TRANSACTIONS,
+  transactionStoreFactory,
+} from '../../transactions/store';
 import { Session } from '../model';
 import type {
   Claims,
@@ -124,7 +127,8 @@ export function sessionStoreFactory<UserClaims extends Claims>(
 /**
  * Stateless session store backed by three base sealed cookies (`Session`,
  * `Authorization`, `Authentication`) plus two fixed slots for each type
- * of `sid`-bound update (`Touch` and `Refresh`).
+ * of `sid`-bound update (`Touch` and `Refresh`). A session too large for both
+ * `Refresh` slots keeps one.
  *
  * Isolating `_touch()` and `updateAuthorization()` into `sid`-bound overlays
  * prevents a delayed touch or token refresh from a prior login from overwriting
@@ -309,6 +313,28 @@ export class NewStatelessSessionStore<
     };
   }
 
+  /**
+   * Names the overlay cookies the current session no longer reads: the older
+   * `Refresh` slot, and slots left over from earlier logins.
+   */
+  async spareOverlayNames(cookies: CookieStore): Promise<Array<string>> {
+    const current = await this.currentEnvelope(cookies);
+    if (!current) return [];
+    const inUse = await Promise.all(
+      OVERLAY_COOKIE_TYPES.map(
+        async (type) =>
+          (
+            await this.readOverlay(cookies, type, current.sid, {
+              recover: false,
+            })
+          ).name,
+      ),
+    );
+    return sessionOverlays(cookies, this.cookieName)
+      .map(({ name }) => name)
+      .filter((name) => !inUse.includes(name));
+  }
+
   async _set(payload: Session<UserClaims>): Promise<void> {
     const cookies = await this.cookieStore();
     const state = overlayState(payload);
@@ -400,16 +426,21 @@ export class NewStatelessSessionStore<
     ]);
 
     const baseWrites = [...sessionWrites, ...authzWrites, ...authnWrites];
-    this.assertBaseSessionBudget(cookies, baseWrites);
+    this.assertBaseSessionBudget(baseWrites);
+    // The authorization code is already spent, so make room for the session
+    // by dropping older pending logins rather than failing this one.
+    const evictions =
+      (await this.planTransactionEviction(cookies, baseWrites)) ?? [];
     // Reject an unusable configuration before replacing a working session.
-    if (this.config.session.idleDuration !== false) {
-      await this.planOverlay(cookies, 'Touch', sid, state.slot, [
-        updatedAt,
-        expiresAt,
-      ]);
-    }
+    const touchWrites =
+      this.config.session.idleDuration === false
+        ? []
+        : await this.planOverlay(cookies, 'Touch', sid, state.slot, [
+            updatedAt,
+            expiresAt,
+          ]);
     if (authorization?.refreshToken) {
-      await this.planOverlay(
+      const refreshWrites = await this.planOverlay(
         cookies,
         'Refresh',
         sid,
@@ -420,12 +451,31 @@ export class NewStatelessSessionStore<
         },
         Number.MAX_SAFE_INTEGER,
       );
+      // The first refresh would spend this token, then fail to save the next.
+      const refreshedBytes = cookiePairsHeaderBytes(
+        [...baseWrites, ...touchWrites, ...refreshWrites].map(
+          ([name, value]) => ({
+            name,
+            value,
+          }),
+        ),
+      );
+      if (refreshedBytes > AUTH_COOKIE_HEADER_LIMIT_BYTES) {
+        throw new Error(
+          `The session's cookies and a refresh token of this size need ${refreshedBytes} bytes of a request's Cookie header, more than ${AUTH_COOKIE_HEADER_LIMIT_BYTES}.`,
+        );
+      }
     }
     const overlayClears = this.clearOverlays(cookies);
     const legacyClears = current?.previousSid
       ? this.clearLegacyOverlays(cookies, current.previousSid, overlayClears)
       : [];
-    this.write(cookies, [...baseWrites, ...overlayClears, ...legacyClears]);
+    this.write(cookies, [
+      ...baseWrites,
+      ...overlayClears,
+      ...legacyClears,
+      ...evictions,
+    ]);
     if (current?.previousSid) {
       for (const type of OVERLAY_COOKIE_TYPES) {
         rememberPredecessor(
@@ -520,9 +570,8 @@ export class NewStatelessSessionStore<
         }
       }
     }
-    const writes = await this.planOverlay(
+    const { slot, writes } = await this.planRefresh(
       cookies,
-      'Refresh',
       payload.sid,
       refreshSlotAt(state.refreshSlot, revision),
       update,
@@ -538,6 +587,7 @@ export class NewStatelessSessionStore<
       state.visibleRevision ?? state.revision,
       payload.authorization.refreshToken,
     );
+    state.refreshSlot = refreshSlotAt(slot, revision);
     state.revision = revision;
     state.visibleRevision = undefined;
     state.grantRevision = undefined;
@@ -608,6 +658,8 @@ export class NewStatelessSessionStore<
     } = {},
   ): Promise<{
     value?: Overlay<T>;
+    /** The cookie `value` was read from. */
+    name?: string;
     firstRefreshSlot?: number;
     visibleRevision?: number;
   }> {
@@ -691,6 +743,7 @@ export class NewStatelessSessionStore<
       if (latest?.revision && (slot === 0 || slot === 1)) {
         return {
           value: latest,
+          name: latestName,
           firstRefreshSlot: refreshSlotAt(slot, latest.revision),
           visibleRevision,
         };
@@ -712,7 +765,7 @@ export class NewStatelessSessionStore<
         }
       }
     }
-    return { value: latest };
+    return { value: latest, name: latestName };
   }
 
   private overlayRevision<T>(entry: Overlay<T>): number {
@@ -808,6 +861,78 @@ export class NewStatelessSessionStore<
       throw new Error('Session updates must fit in one cookie.');
     }
     return writes;
+  }
+
+  /**
+   * Plans the write of a rotated authorization, normally to the alternating
+   * `slot`. The provider has already spent the previous refresh token, so
+   * losing this one signs the user out: whatever is worth less gives way.
+   *
+   * 1. Pending logins are dropped, oldest first.
+   * 2. A session too large for two `Refresh` cookies overwrites its current
+   *    one. Responses that arrive out of order can then only be recovered by
+   *    the worker that wrote them.
+   * 3. The older `Refresh` cookie is cleared too.
+   * 4. So are overlays left over from earlier logins. A cross-site callback
+   *    can't see them, so it doesn't clear them.
+   * 5. The room held back for a missing `Touch` overlay is used.
+   */
+  private async planRefresh(
+    cookies: CookieStore,
+    sid: string,
+    slot: number,
+    update: StoredRefreshOverlay,
+    revision: number,
+  ): Promise<{ slot: number; writes: SealedCookieWrites }> {
+    const plan = (target: number) =>
+      this.planOverlay(cookies, 'Refresh', sid, target, update, revision);
+    const preferred = await plan(slot);
+    const tryFit = (writes: SealedCookieWrites, touch: boolean) =>
+      this.fitBesideSession(cookies, writes, touch);
+
+    const alternating = await tryFit(preferred, true);
+    if (alternating) return { slot, writes: alternating };
+
+    const other = 1 - slot;
+    const reused = await plan(other);
+    const alone = [
+      ...reused,
+      ...this.sealed.clear(cookies, `${this.name('Refresh')}.${slot}`),
+    ];
+    const planned = new Set(alone.map(([name]) => name));
+    const leftovers = (await this.spareOverlayNames(cookies))
+      .filter((name) => !planned.has(name))
+      .flatMap((name) => this.sealed.clear(cookies, name));
+    const cleaned = [...alone, ...leftovers];
+    const writes =
+      (await tryFit(reused, true)) ??
+      (await tryFit(alone, true)) ??
+      (await tryFit(cleaned, true)) ??
+      (await tryFit(cleaned, false));
+    // Nothing fits: let the write report the size it needs.
+    return writes ? { slot: other, writes } : { slot, writes: preferred };
+  }
+
+  /**
+   * Adds the pending logins to clear for `writes` to fit beside the session's
+   * other cookies, or returns `undefined` when clearing them all won't do.
+   */
+  private async fitBesideSession(
+    cookies: CookieStore,
+    writes: SealedCookieWrites,
+    reserveTouch: boolean,
+  ): Promise<SealedCookieWrites | undefined> {
+    const written = new Set(writes.map(([name]) => name));
+    const held = withOverlayReserves(
+      this.sessionCookiePairs(cookies).filter(({ name }) => !written.has(name)),
+      this.cookieName,
+      {
+        touch: reserveTouch && this.config.session.idleDuration !== false,
+        refresh: false,
+      },
+    );
+    const evictions = await this.planTransactionEviction(cookies, writes, held);
+    return evictions && [...writes, ...evictions];
   }
 
   private clearOverlays(cookies: CookieStore): SealedCookieWrites {
@@ -906,34 +1031,33 @@ export class NewStatelessSessionStore<
     return true;
   }
 
-  private assertBaseSessionBudget(
-    cookies: CookieStore,
-    baseWrites: SealedCookieWrites,
-  ): void {
+  private assertBaseSessionBudget(baseWrites: SealedCookieWrites): void {
     const sessionBytes = cookieHeaderBytes(baseWrites);
     if (sessionBytes > SESSION_COOKIE_HEADER_LIMIT_BYTES) {
       throw new Error(
         `The session's cookies need ${sessionBytes} bytes of a request's Cookie header, more than ${SESSION_COOKIE_HEADER_LIMIT_BYTES}.`,
       );
     }
+  }
 
-    const remainingTransactions = this.getRemainingTransactionCookies(cookies);
-    if (remainingTransactions.length === 0) {
-      return;
-    }
-
-    const sessionPairs = baseWrites
-      .filter(([, value]) => value !== '')
-      .map(([name, value]) => ({ name, value }));
-    const combinedBytes = cookiePairsHeaderBytes([
-      ...sessionPairs,
-      ...remainingTransactions,
-    ]);
-    if (combinedBytes > AUTH_COOKIE_HEADER_LIMIT_BYTES) {
-      throw new Error(
-        `The session's cookies combined with pending login cookies need ${combinedBytes} bytes of a request's Cookie header, more than ${AUTH_COOKIE_HEADER_LIMIT_BYTES}.`,
-      );
-    }
+  /**
+   * Clears just enough pending logins for `writes` to fit beside `held`, or
+   * returns `undefined` when clearing them all won't do.
+   */
+  private planTransactionEviction(
+    cookies: CookieStore,
+    writes: SealedCookieWrites,
+    held: Array<{ name: string; value: string }> = [],
+  ): Promise<SealedCookieWrites | undefined> {
+    const session = [
+      ...held,
+      ...writes.map(([name, value]) => ({ name, value })),
+    ];
+    return transactionStoreFactory(this.config, cookies).planEviction(
+      (remaining) =>
+        cookiePairsHeaderBytes([...session, ...remaining]) <=
+        AUTH_COOKIE_HEADER_LIMIT_BYTES,
+    );
   }
 
   private assertOverlayCombinedBudget(
@@ -945,7 +1069,12 @@ export class NewStatelessSessionStore<
       .filter(([, value]) => value !== '')
       .map(([name, value]) => ({ name, value }));
 
-    allPairs.push(...this.otherAuthCookiePairs(cookies, replacedName));
+    const written = new Set(overlayWrites.map(([name]) => name));
+    allPairs.push(
+      ...this.otherAuthCookiePairs(cookies, replacedName).filter(
+        ({ name }) => !written.has(name),
+      ),
+    );
 
     const combinedBytes = cookiePairsHeaderBytes(allPairs);
     if (combinedBytes > AUTH_COOKIE_HEADER_LIMIT_BYTES) {
@@ -958,6 +1087,16 @@ export class NewStatelessSessionStore<
   private otherAuthCookiePairs(
     cookies: CookieStore,
     replacedName: string,
+  ): Array<{ name: string; value: string }> {
+    return [
+      ...this.sessionCookiePairs(cookies, replacedName),
+      ...this.getRemainingTransactionCookies(cookies),
+    ];
+  }
+
+  private sessionCookiePairs(
+    cookies: CookieStore,
+    replacedName?: string,
   ): Array<{ name: string; value: string }> {
     const pairs: Array<{ name: string; value: string }> = sessionOverlays(
       cookies,
@@ -978,8 +1117,6 @@ export class NewStatelessSessionStore<
         }
       }
     }
-
-    pairs.push(...this.getRemainingTransactionCookies(cookies));
     return pairs;
   }
 

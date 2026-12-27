@@ -8,7 +8,9 @@ import {
   NO_STORE_CACHE_CONTROL,
   pathOrURLToURL,
   redirect,
+  resolveTrustedPublicOrigin,
   resolveTrustedRequestOrigin,
+  toPublicRequest,
   toSafeRedirect,
   verifySameOriginRequest,
 } from './url';
@@ -38,6 +40,89 @@ describe('url helpers', () => {
     expect(
       isHttpsOrLoopbackUrl(new URL('https://user:pass@id.example.com')),
     ).toBe(false);
+  });
+
+  describe('behind a reverse proxy', () => {
+    const config = createTestConfig({
+      baseURL: 'https://app.example.com',
+      trustedHosts: ['*.previews.example.com', 'app.example.com:8443'],
+    });
+    const forwarded = (
+      headers: Record<string, string>,
+      url = 'https://localhost:3000/auth/login?returnTo=/a%20b',
+    ) => new Request(url, { headers });
+
+    it('uses a forwarded host only when it is trusted', () => {
+      const https = { 'x-forwarded-proto': 'https' };
+      const resolve = (headers: Record<string, string>, url?: string) =>
+        resolveTrustedPublicOrigin(config, forwarded(headers, url));
+
+      for (const [headers, origin] of [
+        [{ 'x-forwarded-host': 'app.example.com' }, 'https://app.example.com'],
+        [{ host: 'app.example.com' }, 'https://app.example.com'],
+        [
+          { 'x-forwarded-host': 'x.previews.example.com, internal' },
+          'https://x.previews.example.com',
+        ],
+        [
+          { 'x-forwarded-host': 'app.example.com:8443' },
+          'https://app.example.com:8443',
+        ],
+        [
+          { 'x-forwarded-host': 'internal:3000', host: 'app.example.com' },
+          'https://app.example.com',
+        ],
+        [{ 'x-forwarded-host': 'evil.example' }, undefined],
+        [{ 'x-forwarded-host': 'evil.example/@app.example.com' }, undefined],
+        [{ 'x-forwarded-host': 'user@app.example.com' }, undefined],
+        [{ 'x-forwarded-host': 'app.example.com.evil.example' }, undefined],
+        [{}, undefined],
+      ] as Array<[Record<string, string>, string | undefined]>) {
+        expect(resolve({ ...https, ...headers })).toBe(origin);
+      }
+
+      // Plain HTTP is never a trusted public origin.
+      expect(
+        resolve({
+          'x-forwarded-host': 'app.example.com',
+          'x-forwarded-proto': 'http',
+        }),
+      ).toBeUndefined();
+      expect(
+        resolve({
+          'x-forwarded-host': 'app.example.com',
+          'x-forwarded-proto': 'javascript',
+        }),
+      ).toBeUndefined();
+      // A trusted request URL always wins over headers.
+      expect(
+        resolve(
+          { ...https, 'x-forwarded-host': 'x.previews.example.com' },
+          'https://app.example.com/auth/login',
+        ),
+      ).toBe('https://app.example.com');
+    });
+
+    it('readdresses a request without losing its path, headers or body', async () => {
+      const request = new Request('https://localhost:3000/auth/callback?a=1', {
+        method: 'POST',
+        body: 'code=abc&state=xyz',
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded',
+          cookie: 'a=b',
+          'x-forwarded-host': 'app.example.com',
+          'x-forwarded-proto': 'https',
+        },
+      });
+      const result = toPublicRequest(config, request);
+      expect(result.url).toBe('https://app.example.com/auth/callback?a=1');
+      expect(result.method).toBe('POST');
+      expect(result.headers.get('cookie')).toBe('a=b');
+      expect(await result.text()).toBe('code=abc&state=xyz');
+
+      const untrusted = forwarded({ 'x-forwarded-host': 'evil.example' });
+      expect(toPublicRequest(config, untrusted)).toBe(untrusted);
+    });
   });
 
   it('allows relative and same-origin redirects', () => {

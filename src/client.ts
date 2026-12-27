@@ -6,7 +6,7 @@ import type { MondoInstance } from './core/instance';
 import { HttpCookieStore } from './http/cookies';
 import {
   NO_STORE_CACHE_CONTROL,
-  resolveTrustedRequestOrigin,
+  resolveTrustedPublicOrigin,
   toSafeRedirect,
 } from './http/url';
 import {
@@ -48,7 +48,10 @@ export type ProxyOptions = {
    * - Other string paths match the exact path and path-segment descendants
    *   (for example, `'/pricing'` matches `'/pricing'` and `'/pricing/pro'`,
    *   not `'/pricing-admin'`).
-   * - Regular expressions are tested directly against `pathname`.
+   * - Strings match the decoded pathname, so `'/über'` and `'/%C3%BCber'` are
+   *   the same entry.
+   * - Regular expressions are tested against the decoded pathname, or against
+   *   its percent-encoded form when the pattern itself contains a `%`.
    */
   publicPaths?: Array<string | RegExp>;
 
@@ -196,7 +199,7 @@ export class MondoAuthClient<UserClaims extends Claims = Claims> {
       }
 
       const redirectOrigin =
-        resolveTrustedRequestOrigin(this.config, url) ??
+        resolveTrustedPublicOrigin(this.config, request) ??
         new URL(this.config.baseURL).origin;
       const rawReturnTo =
         typeof options.returnTo === 'function'
@@ -270,10 +273,7 @@ function isPublicPath(
     return false;
   }
 
-  return publicPaths.some(
-    (path) =>
-      matchesPublicPath(pathname, path) && matchesPublicPath(decoded, path),
-  );
+  return publicPaths.some((path) => matchesPublicPath(decoded, path));
 }
 
 function normalizePublicPathname(pathname: string): string | undefined {
@@ -300,20 +300,31 @@ function normalizePublicPathname(pathname: string): string | undefined {
   return decoded;
 }
 
-function matchesPublicPath(pathname: string, path: string | RegExp): boolean {
+/**
+ * Matches a decoded pathname, so every spelling of a URL gets one answer.
+ * A pattern containing `%` was written for encoded URLs: test it against the
+ * canonical encoding rather than whatever spelling the client chose.
+ */
+function matchesPublicPath(decoded: string, path: string | RegExp): boolean {
   if (typeof path !== 'string') {
     path.lastIndex = 0;
-    return path.test(pathname);
+    return path.test(
+      path.source.includes('%') ? encodePathname(decoded) : decoded,
+    );
   }
 
   if (path === '/') {
-    return pathname === '/';
+    return decoded === '/';
   }
 
-  const base = path.replace(/\/+$/, '');
+  const base = normalizePublicPathname(path)?.replace(/\/+$/, '');
   if (!base) {
     return false;
   }
 
-  return pathname === base || pathname.startsWith(`${base}/`);
+  return decoded === base || decoded.startsWith(`${base}/`);
+}
+
+function encodePathname(decoded: string): string {
+  return encodeURI(decoded).replace(/[?#]/g, encodeURIComponent);
 }

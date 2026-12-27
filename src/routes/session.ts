@@ -1,6 +1,8 @@
 import type { MondoInstance } from '../core/instance';
+import { isEmptyProjection } from '../http/projection';
 import {
   NO_STORE_CACHE_CONTROL,
+  toPublicRequest,
   verifySameOriginGetRequest,
 } from '../http/url';
 import { type Session, toPublicSession } from '../session/model';
@@ -19,8 +21,10 @@ export interface SessionOptions<UserClaims extends Claims = Claims> {
   /**
    * Transform the session prior to returning it.
    *
-   * Returning an empty value (`undefined`, `null`, `false`, `""`, or `{}`)
-   * fails closed instead of falling back to the raw session.
+   * Also called with `undefined` when signed out, so it can answer anonymous
+   * visitors itself. Returning an empty value (`undefined`, `null`, `false`,
+   * `""`, or `{}`) fails closed instead of falling back to the raw session:
+   * with a 401 when signed out, and a 403 otherwise.
    *
    * @param session - Current session, or `undefined` when missing or expired.
    */
@@ -39,14 +43,16 @@ export type SessionHandler<UserClaims extends Claims = Claims> = (
  *
  * The returned handler reads the sealed session cookies and returns only safe
  * public user claims and timestamps by default (never access, refresh, or ID
- * tokens), or a 401 response when the session is missing or expired.
+ * tokens), or a 401 response when the session is missing or expired and no
+ * `transform` answers for it.
  *
  * @param instance - Validated auth client instance.
  */
 export const sessionHandlerFactory =
   <UserClaims extends Claims>(instance: MondoInstance) =>
   (options?: SessionOptions<UserClaims>) =>
-  async (req: Request): Promise<Response> => {
+  async (request: Request): Promise<Response> => {
+    const req = toPublicRequest(instance.config, request);
     if (req.method !== 'GET') {
       return new Response(null, {
         status: 405,
@@ -84,7 +90,12 @@ async function handler<UserClaims extends Claims>(
     ? sessionStore.touch()
     : sessionStore.get());
 
-  if (!session) {
+  const result = options?.transform
+    ? options.transform(session)
+    : session && toPublicSession(session);
+  const isEmpty = isEmptyProjection(result);
+
+  if (!session && isEmpty) {
     return Response.json(
       {
         error: 'SessionNotFound',
@@ -98,11 +109,7 @@ async function handler<UserClaims extends Claims>(
     );
   }
 
-  const result = options?.transform
-    ? options.transform(session)
-    : toPublicSession(session);
-
-  if (isEmptyProjection(result)) {
+  if (isEmpty) {
     return Response.json(
       {
         error: 'SessionNotFound',
@@ -118,25 +125,4 @@ async function handler<UserClaims extends Claims>(
   return Response.json(result, {
     headers: { 'cache-control': NO_STORE_CACHE_CONTROL },
   });
-}
-
-function isEmptyProjection(value: unknown): boolean {
-  if (
-    value === undefined ||
-    value === null ||
-    value === false ||
-    value === ''
-  ) {
-    return true;
-  }
-
-  if (
-    typeof value === 'object' &&
-    !Array.isArray(value) &&
-    Object.keys(value).length === 0
-  ) {
-    return true;
-  }
-
-  return false;
 }

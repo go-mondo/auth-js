@@ -13,6 +13,7 @@ import {
   getInvalidationGeneration,
   identitiesDiffer,
   isCurrentInvalidationGeneration,
+  onPendingLogoutExpired,
   type ProfileIdentity,
   profileIdentity,
   rememberCachedIdentity,
@@ -63,6 +64,7 @@ type ClientAuthRegistry = {
   unsubscribeAuth?: () => void;
   unsubscribeCache?: () => void;
   readProfile?: (identity: ProfileIdentity) => ProfileIdentity | undefined;
+  cancelRecheck?: () => void;
 };
 
 type AuthQueryWrites = {
@@ -437,6 +439,8 @@ function ensureSubscribed(
       handleAuthStateEvent(liveClient, liveRegistry, event);
     });
     registry.unsubscribeAuth = unsubscribeAuth;
+    // A logout may already be pending, and its event won't come again.
+    armRecheck(queryClient, registry);
   }
 
   if (
@@ -505,6 +509,8 @@ function ensureSubscribed(
 function detachRegistry(registry: ClientAuthRegistry): void {
   if (registry.readProfile) profileReaders.delete(registry.readProfile);
   registry.readProfile = undefined;
+  registry.cancelRecheck?.();
+  registry.cancelRecheck = undefined;
   registry.unsubscribeAuth?.();
   registry.unsubscribeAuth = undefined;
   registry.unsubscribeCache?.();
@@ -524,6 +530,8 @@ function handleAuthStateEvent(
     return;
   }
 
+  armRecheck(queryClient, registry);
+
   const generation = getInvalidationGeneration();
   for (const tracked of [...registry.keys.values()]) {
     if (!isCurrentInvalidationGeneration(generation)) return;
@@ -532,6 +540,34 @@ function handleAuthStateEvent(
     } catch {
       // A subscriber may throw synchronously. Always clear the other keys.
     }
+  }
+}
+
+function armRecheck(
+  queryClient: QueryClient,
+  registry: ClientAuthRegistry,
+): void {
+  registry.cancelRecheck?.();
+  registry.cancelRecheck = onPendingLogoutExpired(() =>
+    recheckEmptyQueries(queryClient, registry),
+  );
+}
+
+// A pending logout clears tokens, caches `null` as a fresh profile and hides the
+// outgoing account. If the server never confirmed it, the logout may have failed
+// or the user may have signed back in, so ask again instead of waiting for
+// staleTime, focus or a remount.
+function recheckEmptyQueries(
+  queryClient: QueryClient,
+  registry: ClientAuthRegistry,
+): void {
+  const cache = queryClient.getQueryCache?.();
+  for (const { queryHash } of [...registry.keys.values()]) {
+    const query = cache?.get(queryHash);
+    if (!query || query.state.data != null) continue;
+    void queryClient.invalidateQueries({
+      predicate: (candidate) => candidate === query,
+    });
   }
 }
 

@@ -11,8 +11,9 @@ export function redactSensitiveText(input: string): string {
         /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g,
         '[REDACTED_JWT]',
       )
-      // Redact iron-session / iron-webcrypto seals
-      .replace(/\bFe26\.2\*\*[^\s;"']+/g, '[REDACTED_SEAL]')
+      // Redact iron-session / iron-webcrypto seals. The password id after the
+      // version is empty only when a seal was made without one.
+      .replace(/\bFe26\.2\*[^\s;"']+/g, '[REDACTED_SEAL]')
       // Redact Bearer / Basic authorization headers
       .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9\-._~+/]+=*/gi, '$1 [REDACTED]')
       // Redact Cookie / Set-Cookie headers

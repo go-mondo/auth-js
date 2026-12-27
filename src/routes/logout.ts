@@ -6,6 +6,7 @@ import {
   pathOrURLToURL,
   redirect,
   resolveTrustedRequestOrigin,
+  toPublicRequest,
   toSafeRedirect,
   verifySameOriginRequest,
 } from '../http/url';
@@ -59,7 +60,8 @@ export type LogoutHandler = (
 export const logoutHandlerFactory =
   <UserClaims extends Claims>(instance: MondoInstance): LogoutHandler =>
   (options?: LogoutOptions) =>
-  async (req: Request): Promise<Response> => {
+  async (request: Request): Promise<Response> => {
+    const req = toPublicRequest(instance.config, request);
     const refused = refusal(instance.config, req);
     if (refused) return refused;
     try {

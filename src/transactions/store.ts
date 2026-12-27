@@ -14,9 +14,10 @@ import {
   COOKIE_LIMIT_BYTES,
   cookiePairsHeaderBytes,
   MAX_PIECES,
+  type SealedCookieWrites,
   sessionOverlays,
-  withOverlayReserves,
   TRANSACTION_COOKIE_HEADER_LIMIT_BYTES,
+  withOverlayReserves,
 } from '../session/stores/sealed-cookies';
 import { epoch } from '../session/utils';
 
@@ -33,6 +34,8 @@ export const MAX_TRANSACTION_SLOT_BYTES = Math.floor(
     (MAX_CONCURRENT_TRANSACTIONS - 1) * 2) /
     MAX_CONCURRENT_TRANSACTIONS,
 );
+
+type MaybePromise<T> = T | Promise<T>;
 
 let saveSequence = 0;
 
@@ -79,6 +82,12 @@ export type AuthVerification = Pick<
   /** Application URL to redirect to after the callback succeeds. */
   return_to?: string;
 
+  /**
+   * Scope requested by this login when it differs from the configured one.
+   * Empty when unknown.
+   */
+  scope?: string;
+
   /** Replacement session slots for callbacks without prior session cookies. */
   slots?: number;
   /** Distinguishes previous login slots without carrying credentials. */
@@ -117,7 +126,8 @@ export type ConsumeTransactionResult =
 /**
  * Creates the transaction store used during login and callback.
  *
- * Existing sessions are preserved until the replacement callback succeeds.
+ * Existing sessions are preserved until the replacement callback succeeds,
+ * unless their cookies leave no room to start a login at all.
  *
  * @param config - Validated auth configuration.
  * @param cookieStore - Cookie store bound to the login or callback request.
@@ -139,6 +149,7 @@ export function transactionStoreFactory(
       issuer: config.issuerBaseURL,
       clientId: config.clientId,
       sessionCookieName: config.session.name,
+      sessionCookieOptions: config.session.cookie,
       reserveTouchOverlay: config.session.idleDuration !== false,
     },
   );
@@ -149,6 +160,11 @@ export type TransactionStoreBinding = {
   issuer?: string;
   clientId?: string;
   sessionCookieName?: string;
+  /**
+   * Attributes the session cookies are written with. Lets a login that can't
+   * fit beside them clear them.
+   */
+  sessionCookieOptions?: SerializeOptions;
   /**
    * Hold back room for the session's sliding-expiry `Touch` overlay. Set
    * `false` when idle expiry is disabled and touches are never written.
@@ -180,6 +196,7 @@ export class TransactionStore {
   private readonly issuer: string;
   private readonly clientId: string;
   private readonly sessionCookieName?: string;
+  private readonly sessionCookieOptions?: SerializeOptions;
   private readonly reserveTouchOverlay: boolean;
 
   constructor(
@@ -201,6 +218,7 @@ export class TransactionStore {
     this.issuer = binding.issuer ?? '';
     this.clientId = binding.clientId ?? '';
     this.sessionCookieName = binding.sessionCookieName;
+    this.sessionCookieOptions = binding.sessionCookieOptions;
     this.reserveTouchOverlay = binding.reserveTouchOverlay ?? true;
   }
 
@@ -209,10 +227,19 @@ export class TransactionStore {
    * (`${cookieName}.${txId}`), pruning expired cookies and expiring the oldest
    * entries when sequential starts exceed {@link MAX_CONCURRENT_TRANSACTIONS}.
    *
+   * When the current session leaves no room for the login, clears the cookies
+   * it no longer reads, then all of them: they may outlive the session, and
+   * would block every retry.
+   *
+   * @param options.spareSessionCookies - Names the session cookies that can be
+   * cleared without ending the session.
    * @throws A 400 error if the serialized transaction cookie exceeds
    * {@link COOKIE_LIMIT_BYTES}.
    */
-  async save(value: AuthVerification): Promise<void> {
+  async save(
+    value: AuthVerification,
+    options: { spareSessionCookies?: () => Promise<Array<string>> } = {},
+  ): Promise<void> {
     const now = epoch();
     const createdAtMs = Date.now();
     const sequence = ++saveSequence;
@@ -226,18 +253,35 @@ export class TransactionStore {
     const existingSessionPairs = this.getExistingSessionCookies();
     // Keep room for the session's overlays that are not written yet, so
     // pending logins can't crowd out later touches or refresh rotations.
-    // When that leaves no room for this login, fall back to the unreserved
-    // budget: signing in replaces the session, and failing it locks the
-    // user out.
-    const reservedSessionPairs =
-      this.withSessionOverlayReserves(existingSessionPairs);
-    const budgets =
-      reservedSessionPairs.length > existingSessionPairs.length
-        ? [reservedSessionPairs, existingSessionPairs]
-        : [existingSessionPairs];
+    // When that leaves no room for this login, hold back less, then nothing,
+    // then clear the session's superseded overlays. Finally resort to replacing
+    // the session's cookies now instead of at the callback: signing in replaces
+    // the session, and failing it locks the user out.
+    const budgets: Array<
+      () => MaybePromise<Array<{ name: string; value: string }>>
+    > = [
+      () => this.withSessionOverlayReserves(existingSessionPairs, 2),
+      () => this.withSessionOverlayReserves(existingSessionPairs, 1),
+      () => existingSessionPairs,
+    ];
+    if (existingSessionPairs.length > 0 && this.sessionCookieOptions) {
+      const { spareSessionCookies } = options;
+      if (spareSessionCookies) {
+        budgets.push(async () => {
+          const spare = new Set(await spareSessionCookies());
+          return existingSessionPairs.filter(({ name }) => !spare.has(name));
+        });
+      }
+      budgets.push(() => []);
+    }
 
     const probeSlotName = this.slotCookieName(0);
-    const candidates = returnToCandidates(value.return_to);
+    // Forgetting the scope only costs extra refreshes, so it goes before any
+    // part of the return URL.
+    const scopes = value.scope ? [value.scope, ''] : [value.scope];
+    const candidates = returnToCandidates(value.return_to).flatMap((returnTo) =>
+      scopes.map((scope) => ({ returnTo, scope })),
+    );
     const sealedCache = new Map<
       number,
       { entry: StoredTransaction; sealed: string } | { error: Error }
@@ -248,15 +292,14 @@ export class TransactionStore {
         return cached;
       }
 
-      const candidateReturnTo = candidates[index];
+      const { returnTo, scope } = candidates[index] ?? {};
       const candidateEntry: StoredTransaction = {
         code_verifier: value.code_verifier,
         nonce: value.nonce,
         state: value.state,
         ...(value.max_age !== undefined ? { max_age: value.max_age } : {}),
-        ...(candidateReturnTo !== undefined
-          ? { return_to: candidateReturnTo }
-          : {}),
+        ...(returnTo !== undefined ? { return_to: returnTo } : {}),
+        ...(scope !== undefined ? { scope } : {}),
         ...(value.slots === undefined
           ? { response_mode: value.response_mode }
           : {
@@ -311,7 +354,8 @@ export class TransactionStore {
     let entry: StoredTransaction | undefined;
     let sealed: string | undefined;
     let sessionPairs = existingSessionPairs;
-    budget: for (const pairs of budgets) {
+    budget: for (const budget of budgets) {
+      const pairs = await budget();
       const sessionBytes = cookiePairsHeaderBytes(pairs);
       const dynamicHeadroom =
         AUTH_COOKIE_HEADER_LIMIT_BYTES -
@@ -381,6 +425,16 @@ export class TransactionStore {
           { status: 400, statusCode: 400 },
         )
       );
+    }
+
+    const keptNames = new Set(sessionPairs.map(({ name }) => name));
+    for (const { name } of existingSessionPairs) {
+      if (keptNames.has(name)) continue;
+      this.cookieStore.set(name, '', {
+        ...this.sessionCookieOptions,
+        httpOnly: true,
+        maxAge: 0,
+      });
     }
 
     const { active, invalidNames } = await this.scanTransactions(now);
@@ -527,6 +581,28 @@ export class TransactionStore {
     return toAuthVerification(latest.item);
   }
 
+  /**
+   * Plans the writes that clear unreadable transactions, then the oldest
+   * pending ones, until `fits` accepts the cookies left. Returns `undefined`
+   * when clearing them all would not be enough.
+   */
+  async planEviction(
+    fits: (remaining: Array<{ name: string; value: string }>) => boolean,
+  ): Promise<SealedCookieWrites | undefined> {
+    if (fits(this.getCandidateCookies())) return [];
+    if (!fits([])) return undefined;
+
+    const { active, invalidNames } = await this.scanTransactions(epoch());
+    const remaining = active.sort(compareTransactionAge);
+    const names = [...invalidNames];
+    while (!fits(remaining)) {
+      const oldest = remaining.shift();
+      if (!oldest) break;
+      names.push(oldest.name);
+    }
+    return names.map((name) => [name, '', this.clearOptions()]);
+  }
+
   /** Clears all verification cookies (both addressed and base name). */
   destroy(): void {
     const names = new Set<string>([this.cookieName]);
@@ -556,11 +632,12 @@ export class TransactionStore {
 
   /**
    * Adds the room a signed-in session still needs for overlays it has not
-   * written yet: a `Touch` overlay, and a rotation-only `Refresh` overlay when
-   * the session holds authorization cookies.
+   * written yet: a `Touch` overlay, and rotation-only `Refresh` overlays in
+   * `refreshSlots` slots when the session holds authorization cookies.
    */
   private withSessionOverlayReserves(
     pairs: Array<{ name: string; value: string }>,
+    refreshSlots: 1 | 2,
   ): Array<{ name: string; value: string }> {
     const prefix = this.sessionCookieName;
     if (!prefix || pairs.length === 0) {
@@ -574,6 +651,7 @@ export class TransactionStore {
     return withOverlayReserves(pairs, prefix, {
       touch: this.reserveTouchOverlay,
       refresh: pairs.some(({ name }) => isPart(name, 'Authorization')),
+      refreshSlots,
     });
   }
 
@@ -692,11 +770,11 @@ export class TransactionStore {
   }
 
   private clearCookie(name: string): void {
-    this.cookieStore.set(name, '', {
-      ...this.cookieOptions,
-      httpOnly: true,
-      maxAge: 0,
-    });
+    this.cookieStore.set(name, '', this.clearOptions());
+  }
+
+  private clearOptions(): SerializeOptions {
+    return { ...this.cookieOptions, httpOnly: true, maxAge: 0 };
   }
 }
 
@@ -723,6 +801,7 @@ function toAuthVerification(item: StoredTransaction): AuthVerification {
     state: item.state,
     max_age: item.max_age,
     return_to: item.return_to,
+    scope: item.scope,
     slots: item.s ?? item.slots,
     previousTag: item.b,
     response_mode:

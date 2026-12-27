@@ -1042,6 +1042,31 @@ describe('TransactionStore', () => {
     }
   });
 
+  it('keeps the requested scope, giving it up only when the login would not fit', async () => {
+    const config = createTestConfig();
+    const save = async (scope: string) => {
+      const store = transactionStoreFactory(config, new MemoryCookieStore());
+      await store.save({
+        code_verifier: 'v'.repeat(43),
+        nonce: 'n'.repeat(43),
+        state: 's'.repeat(43),
+        return_to: '/projects/42/settings',
+        scope,
+      });
+      const result = await store.consume('s'.repeat(43));
+      return result.status === 'ok' ? result.transaction : undefined;
+    };
+
+    await expect(save('openid reports:read')).resolves.toMatchObject({
+      return_to: '/projects/42/settings',
+      scope: 'openid reports:read',
+    });
+    await expect(save('scope '.repeat(300))).resolves.toMatchObject({
+      return_to: '/projects/42/settings',
+      scope: '',
+    });
+  });
+
   it('seals return_to fallback candidates lazily so normal logins perform a single seal', async () => {
     const config = createTestConfig();
     const jar = new MemoryCookieStore();

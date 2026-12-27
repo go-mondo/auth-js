@@ -330,6 +330,30 @@ describe('callbackHandlerFactory', () => {
     expect(response.headers.get('location')).toBe('https://app.example.com/');
   });
 
+  it('stays on the trusted host that started the login when returnTo was dropped', async () => {
+    mocks.transactionStoreFactory.mockReturnValue(
+      mockTx({
+        code_verifier: 'verifier',
+        nonce: 'nonce',
+        response_mode: 'query',
+        state: 'state',
+      }),
+    );
+    mocks.sessionStoreFactory.mockReturnValue({ set: vi.fn() });
+
+    const response = await handler(undefined, {
+      trustedHosts: ['preview.example.com'],
+    })(
+      new Request(
+        'https://preview.example.com/auth/callback?code=abc&state=state',
+      ),
+    );
+
+    expect(response.headers.get('location')).toBe(
+      'https://preview.example.com/',
+    );
+  });
+
   it('cleans up the transaction and displays a sanitized message when consent is denied', async () => {
     const transactionStore = mockTx({
       code_verifier: 'verifier',
@@ -631,6 +655,42 @@ describe('callbackHandlerFactory', () => {
         status: 400,
       }),
     });
+  });
+
+  it('records the requested scope when the provider omits the granted one', async () => {
+    const complete = async (
+      transactionScope: string | undefined,
+      granted?: string,
+    ) => {
+      const store = { set: vi.fn() };
+      mocks.sessionStoreFactory.mockReturnValue(store);
+      mocks.transactionStoreFactory.mockReturnValue(
+        mockTx({
+          code_verifier: 'verifier',
+          nonce: 'nonce',
+          response_mode: 'query',
+          scope: transactionScope,
+          state: 'state',
+        }),
+      );
+      mocks.fromTokenEndpointResponse.mockReturnValue({
+        user: { tnt: 'tenant' },
+        authorization: { accessToken: 'token', scope: granted },
+      });
+      await handler(undefined, {
+        authorization: { scope: 'openid profile' },
+      })(
+        new Request(
+          'https://app.example.com/auth/callback?code=abc&state=state',
+        ),
+      );
+      return store.set.mock.calls[0]?.[0].authorization.scope;
+    };
+
+    await expect(complete(undefined)).resolves.toBe('openid profile');
+    await expect(complete('openid email')).resolves.toBe('openid email');
+    await expect(complete('')).resolves.toBeUndefined();
+    await expect(complete('openid email', 'openid')).resolves.toBe('openid');
   });
 });
 

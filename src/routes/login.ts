@@ -7,6 +7,7 @@ import {
   NO_STORE_CACHE_CONTROL,
   redirect,
   resolveTrustedRequestOrigin,
+  toPublicRequest,
   toSafeRedirect,
 } from '../http/url';
 import { discoverOIDC } from '../oauth/oidc';
@@ -57,7 +58,8 @@ export type LoginHandler = (
 export const loginHandlerFactory =
   (instance: MondoInstance) =>
   (options?: LoginOptions) =>
-  async (req: Request): Promise<Response> => {
+  async (request: Request): Promise<Response> => {
+    const req = toPublicRequest(instance.config, request);
     if (req.method !== 'GET') {
       return new Response(null, {
         status: 405,
@@ -112,6 +114,7 @@ async function handler(
 ): Promise<Response> {
   const oidc = await import('openid-client');
   const transactionStore = transactionStoreFactory(config, cookies);
+  const sessionStore = new NewStatelessSessionStore(config, () => cookies);
 
   const returnTo = options?.returnTo || requestOrigin || config.baseURL;
 
@@ -138,6 +141,11 @@ async function handler(
       parameters.response_mode ?? config.authorization.response_mode,
   };
 
+  // The provider may leave out the granted scope when it matches the request.
+  if (parameters.scope !== config.authorization.scope) {
+    authVerification.scope = parameters.scope ?? '';
+  }
+
   // Explicitly preserve max_age: 0 so immediate re-authentication is enforced.
   if (parameters.max_age !== undefined) {
     authVerification.max_age = parameters.max_age;
@@ -158,12 +166,13 @@ async function handler(
     authVerification.response_mode === 'form_post' ||
     config.session.cookie.sameSite === 'strict'
   ) {
-    const store = new NewStatelessSessionStore(config, () => cookies);
-    const previous = await store.replacementSlots(cookies);
+    const previous = await sessionStore.replacementSlots(cookies);
     authVerification.slots = previous?.slots ?? 0;
     authVerification.previousTag = previous?.previousTag ?? NO_PREVIOUS_LOGIN;
   }
-  await transactionStore.save(authVerification);
+  await transactionStore.save(authVerification, {
+    spareSessionCookies: () => sessionStore.spareOverlayNames(cookies),
+  });
 
   return redirect(authorizationUrl, 303);
 }

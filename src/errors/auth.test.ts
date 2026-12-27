@@ -1,3 +1,4 @@
+import { sealData } from 'iron-session';
 import { describe, expect, it } from 'vitest';
 import { Session } from '../session/model';
 import { AccessTokenError, AccessTokenErrorCode } from './access-token';
@@ -148,5 +149,25 @@ describe('AuthError and redactSensitiveText', () => {
     expect(redacted).toContain('[REDACTED_SEAL]');
     expect(redacted).toContain('Cookie: [REDACTED]');
     expect(redacted).toContain('Set-Cookie: [REDACTED]');
+  });
+
+  it('redacts seals produced by iron-session, which always name a password id', async () => {
+    const seal = await sealData(
+      { user: 'alice' },
+      { password: { 4012345678: 'p'.repeat(32) } },
+    );
+    expect(seal).toMatch(/^Fe26\.2\*4012345678\*/);
+
+    for (const line of [
+      `failed to read ${seal}`,
+      `first piece 2.${seal}; next`,
+      `value="${seal}"`,
+    ]) {
+      const redacted = redactSensitiveText(line);
+      expect(redacted).toContain('[REDACTED_SEAL]');
+      for (const part of seal.split('*').filter((part) => part.length > 12)) {
+        expect(redacted).not.toContain(part);
+      }
+    }
   });
 });

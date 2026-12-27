@@ -776,36 +776,64 @@ describe('createAccessTokenProvider', () => {
     provider.dispose();
   });
 
-  it('starts a fresh fetch immediately when a new caller runs right after the sole waiter aborts', async () => {
-    const fetchMock = vi
-      .fn()
-      .mockImplementationOnce(
-        (_url: unknown, init?: RequestInit) =>
-          new Promise((_resolve, reject) => {
-            init?.signal?.addEventListener('abort', () => {
-              reject(init.signal?.reason ?? new Error('aborted'));
-            });
-          }),
-      )
-      .mockResolvedValueOnce(tokenResponse('fresh-after-abort'));
+  it('lets the request finish after its only caller aborts, and shares it with the next caller', async () => {
+    let resolveToken!: (value: unknown) => void;
+    const fetchMock = vi.fn(
+      (_url: unknown, _init?: RequestInit) =>
+        new Promise((resolve) => {
+          resolveToken = resolve;
+        }),
+    );
     vi.stubGlobal('fetch', fetchMock);
 
     const provider = createAccessTokenProvider();
-    const ac1 = new AbortController();
-
+    const controller = new AbortController();
     const caller1 = provider.getAccessToken({
-      request: { signal: ac1.signal },
+      request: { signal: controller.signal },
     });
-    // Abort caller1 and synchronously call getAccessToken() on the same tick.
-    ac1.abort(new Error('caller-1-aborted'));
-    const caller2 = provider.getAccessToken();
-
+    controller.abort(new Error('caller-1-aborted'));
     await expect(caller1).rejects.toThrow('caller-1-aborted');
+
+    // The response may carry a rotated refresh token, so the browser has to
+    // receive it. Starting a second refresh would spend the old one again.
+    expect(fetchMock.mock.calls[0]?.[1]?.signal ?? undefined).toBeUndefined();
+    const caller2 = provider.getAccessToken();
+    resolveToken(tokenResponse('shared-after-abort'));
+
     await expect(caller2).resolves.toMatchObject({
-      accessToken: 'fresh-after-abort',
+      accessToken: 'shared-after-abort',
     });
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await expect(provider.getAccessToken()).resolves.toMatchObject({
+      accessToken: 'shared-after-abort',
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
     provider.dispose();
+  });
+
+  it('stops sharing a request that has stalled', async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchMock = vi
+        .fn()
+        .mockReturnValueOnce(new Promise(() => {}))
+        .mockResolvedValue(tokenResponse('retried'));
+      vi.stubGlobal('fetch', fetchMock);
+      const provider = createAccessTokenProvider();
+      void provider.getAccessToken();
+
+      vi.advanceTimersByTime(29_000);
+      void provider.getAccessToken();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      vi.advanceTimersByTime(1_000);
+      await expect(provider.getAccessToken()).resolves.toMatchObject({
+        accessToken: 'retried',
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      provider.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

@@ -579,6 +579,49 @@ describe('getAccessTokenFactory', () => {
     expect(s2.authorization?.refreshToken).toBe('rt-narrow-2');
   });
 
+  it('refreshes the whole sign-in token when the session already covers the requested scopes', async () => {
+    const session = createSession({
+      authorization: {
+        accessToken: 'expired-token',
+        expiresAt: epoch() - 10,
+        scope: 'openid email reports:read',
+        refreshToken: 'rt-covered-1',
+      },
+    });
+    mockStore(session);
+    // A compliant provider narrows the token when asked for fewer scopes.
+    mocks.refreshTokenGrant.mockImplementation(
+      async (_config, _token, params?: URLSearchParams) => ({
+        access_token: 'renewed-token',
+        expires_in: 3600,
+        refresh_token: 'rt-covered-2',
+        scope: params?.get('scope') ?? undefined,
+      }),
+    );
+
+    const first = await getToken({ scopes: ['reports:read'] });
+    const second = await getToken({ scopes: ['reports:read'] });
+
+    expect(first).toMatchObject({
+      accessToken: 'renewed-token',
+      scope: 'openid email reports:read',
+    });
+    expect(second.accessToken).toBe('renewed-token');
+    expect(mocks.refreshTokenGrant).toHaveBeenCalledTimes(1);
+    expect(session.authorization).toMatchObject({
+      accessToken: 'renewed-token',
+      refreshToken: 'rt-covered-2',
+    });
+
+    // An explicit refresh still asks for a token limited to those scopes.
+    const narrowed = await getToken({
+      scopes: ['reports:read'],
+      refresh: true,
+    });
+    expect(narrowed.scope).toBe('reports:read');
+    expect(session.authorization?.scope).toBe('openid email reports:read');
+  });
+
   it('keeps narrowed-scope protection active after a large-token rotation-only overlay (empty accessToken)', async () => {
     const session = createSession({
       authorization: {

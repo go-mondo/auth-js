@@ -16,6 +16,7 @@ import {
   NO_STORE_CACHE_CONTROL,
   redirect,
   resolveTrustedRequestOrigin,
+  toPublicRequest,
   toSafeRedirect,
 } from '../http/url';
 import { discoverOIDC } from '../oauth/oidc';
@@ -68,7 +69,8 @@ export type CallbackHandler = (
 export const callbackHandlerFactory =
   <UserClaims extends Claims>(instance: MondoInstance) =>
   (options?: CallbackOptions) =>
-  async (req: Request): Promise<Response> => {
+  async (request: Request): Promise<Response> => {
+    const req = toPublicRequest(instance.config, request);
     const method = req.method.toUpperCase();
     if (method !== 'GET' && method !== 'POST') {
       return new Response(null, {
@@ -293,13 +295,20 @@ async function handler<UserClaims extends Claims>(
   }
 
   const session = fromTokenEndpointResponse<UserClaims>(tokens);
+  // RFC 6749 section 5.1: an omitted scope means the requested one was granted.
+  if (session.authorization && session.authorization.scope === undefined) {
+    session.authorization.scope =
+      (authVerification.scope ?? config.authorization.scope) || undefined;
+  }
   if (authVerification.slots !== undefined) {
     overlayState(session).loginSlots = authVerification.slots;
     overlayState(session).previousTag = authVerification.previousTag;
   }
   // Configured return paths may be relative. Resolve them on the validated
   // callback origin, and re-verify absolute destinations against trusted origins.
-  const target = authVerification.return_to || config.baseURL;
+  // Without one, stay on the host that now holds the session: a trusted
+  // preview host's cookies don't reach `baseURL`.
+  const target = authVerification.return_to || requestUrl.origin;
   const destination = resolveCallbackDestination(
     config,
     target,
