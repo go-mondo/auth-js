@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.0.1](https://github.com/go-mondo/auth-js/compare/v3.0.0...v3.0.1) (2026-12-27)
+
+
+### Bug Fixes
+
+* repair the release build and point package metadata at the renamed repo ([#39](https://github.com/go-mondo/auth-js/issues/39)) ([7ac500c](https://github.com/go-mondo/auth-js/commit/7ac500c96537695c3e3325fea8a5a49bb34be429))
+
 ## [3.0.0](https://github.com/go-mondo/nextjs-auth/compare/v2.0.1...v3.0.0) (2026-12-27)
 
 
