@@ -1,5 +1,16 @@
 # Changelog
 
+## [3.0.0](https://github.com/go-mondo/nextjs-auth/compare/v2.0.1...v3.0.0) (2026-12-27)
+
+
+### ⚠ BREAKING CHANGES
+
+* **security:** Package renamed from @go-mondo/nextjs-auth to @go-mondo/auth-js.
+
+### Features
+
+* **security:** harden sessions, proxy authorization, redirects, and boundaries ([#37](https://github.com/go-mondo/nextjs-auth/issues/37)) ([fce195e](https://github.com/go-mondo/nextjs-auth/commit/fce195ea1ebc38c8592592ced08e92ee56b1dafa)), closes [#36](https://github.com/go-mondo/nextjs-auth/issues/36)
+
 ## [2.0.1](https://github.com/go-mondo/nextjs-auth/compare/v2.0.0...v2.0.1) (2026-12-15)
 
 
